@@ -1886,6 +1886,22 @@ config REGULATOR_WM8994
 	  This driver provides support for the voltage regulators on the
 	  WM8994 CODEC.
 
+config QPNP_REVID
+	tristate "QPNP Revision ID Peripheral"
+	depends on SPMI
+	help
+	  QPNP revision ID peripheral driver. Publishes the PMIC subtype and
+	  silicon revision so that peripheral drivers (e.g. QPNP LAB/IBB) can
+	  select the right hardware version tables.
+
+config REGULATOR_QPNP_LABIBB
+	tristate "Qualcomm Technologies, Inc. QPNP LAB/IBB regulator support"
+	depends on SPMI
+	help
+	  Qualcomm QPNP LAB/IBB regulator driver. LAB is the positive boost
+	  (ELVDD) and IBB is the inverting buck-boost (ELVSS) supply pair for
+	  AMOLED display panels.
+
 config REGULATOR_QCOM_LABIBB
 	tristate "Qualcomm LAB/IBB regulator support"
 	depends on SPMI || COMPILE_TEST
