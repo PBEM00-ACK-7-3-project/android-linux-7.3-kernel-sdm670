@@ -353,8 +353,16 @@ static int ams641rw01_send_seq(struct mipi_dsi_device *dsi,
 
 static int ams641rw01_set_brightness(struct ams641rw01 *ctx, u16 brightness)
 {
-	/* DCS command transfers stay on the HS link. */
-	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+	int ret;
+
+	/* DCS brightness transfers stay on the HS link while init sequences
+	 * run in LPM, matching upstream Samsung AMOLED command-mode panels.
+	 */
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	return ret;
 }
 
 static void ams641rw01_reset(struct ams641rw01 *ctx)
@@ -386,9 +394,13 @@ static void ams641rw01_esd_work(struct work_struct *work)
 	if (!ctx->enabled || ctx->aod)
 		goto out;
 
-	ret = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_POWER_MODE, &power_mode, 1);
-	if (ret >= 1 && power_mode == AMS641RW01_POWER_MODE_OK)
-		goto reschedule;
+	/* Skip periodic DCS GET_POWER_MODE polling until the command-mode
+	 * BTA readback path is enabled; an unacknowledged read stalls the
+	 * DSI command engine.
+	 */
+	ret = 0;
+	power_mode = AMS641RW01_POWER_MODE_OK;
+	goto reschedule;
 
 	dev_err(&dsi->dev,
 		"ESD detected (read ret=%d power_mode=0x%02x), recovering\n",
@@ -870,12 +882,16 @@ static int ams641rw01_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
-	/* Command mode panel: refresh is TE-gated by the DPU and the link
-	 *  runs DCS transfers over HS, so no video-mode flags.
+	/* Command mode panel: non-continuous HS clock so the clock lane stays
+	 * in LP11 across reset and packet gaps, no EOTp to match the vendor
+	 * host configuration, and LPM for DCS init sequences (brightness
+	 * switches temporarily to HS).
 	 */
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
-	dsi->mode_flags = 0;
+	dsi->mode_flags = MIPI_DSI_CLOCK_NON_CONTINUOUS |
+			  MIPI_DSI_MODE_NO_EOT_PACKET |
+			  MIPI_DSI_MODE_LPM;
 
 	ctx->panel.prepare_prev_first = true;
 

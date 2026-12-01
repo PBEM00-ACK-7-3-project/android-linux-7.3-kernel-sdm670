@@ -232,6 +232,25 @@
 
 			phys = <&mdss_dsi0_phy>;
 
+			/*
+			 * Clock lane timings the panel expects.  The generic
+			 * DSI driver derives them from the link rate, the
+			 * panel needs the values from its own description.
+			 */
+			qcom,mdss-dsi-t-clk-pre = <0x35>;
+			qcom,mdss-dsi-t-clk-post = <0x0e>;
+
+			/*
+			 * Line inside the frame at which the display
+			 * controller raises the tear event that completes
+			 * the tear check on its own.
+			 */
+			qcom,mdss-dsi-te-sync-height = <0x0924>;
+
+			/* Panel-specific D-PHY lane timing parameters. */
+			qcom,mdss-dsi-panel-phy-timings = [00 22 09 09 25 23 09 09
+				06 03 04 00];
+
 			vdda-supply = <&pm660_l1>;
 			refgen-supply = <&refgen>;
 
@@ -254,6 +273,9 @@
 					mdss_dsi0_out: endpoint {
 						remote-endpoint = <&panel_in>;
 						data-lanes = <0 1 2 3>;
+						/* Drive ping-pong TE pacing from the WD timer0 heartbeat
+						 * sourced by the 19.2 MHz vsync clock. */
+						qcom,te-source = "timer0";
 					};
 				};
 			};
@@ -269,6 +291,8 @@
 
 				vddio-supply = <&pm660_l8>;
 				vdda-supply = <&pm660l_l6>;
+				lab-supply = <&lab_regulator>;
+				ibb-supply = <&ibb_regulator>;
 
 				peak-brightness = <4300000>;
 				color-primaries = <15000 15500 34000 16000
