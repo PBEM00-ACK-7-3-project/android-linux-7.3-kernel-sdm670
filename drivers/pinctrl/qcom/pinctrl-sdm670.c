@@ -1286,8 +1286,11 @@ static const struct msm_pingroup sdm670_groups[] = {
 	SDC_QDSD_PINGROUP(sdc2_data, 0x99a000, 9, 0),
 };
 
+/* Reserved = no consumer in the device tree. Includes never-powered
+ * register slots (NORTH pin 81 among them) that abort on read.
+ */
 static const int sdm670_reserved_gpios[] = {
-	58, 59, 60, 61, 62, 63, 64, 69, 70, 71, 72, 73, 74, 104, -1
+	58, 59, 60, 61, 62, 63, 64, 69, 70, 71, 72, 73, 74, 81, 104, -1
 };
 
 static const struct msm_gpio_wakeirq_map sdm670_pdc_map[] = {

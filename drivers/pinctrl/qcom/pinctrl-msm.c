@@ -680,6 +680,12 @@ static void msm_gpio_dbg_show_one(struct seq_file *s,
 		"pull up",
 	};
 
+	/*
+	 * Some TLMM slots sit in never-powered register pages and abort on
+	 * read. Reserved pins are already excluded from the gpiochip valid
+	 * mask; keep the same gate here so the debugfs dump can never touch
+	 * them.
+	 */
 	if (!gpiochip_line_is_valid(chip, offset))
 		return;
 
