@@ -825,7 +825,11 @@ static const struct regmap_config disp_cc_sdm845_regmap_config = {
 	.reg_bits	= 32,
 	.reg_stride	= 4,
 	.val_bits	= 32,
-	.max_register	= 0x10000,
+	/* The debugfs `registers` dump walks max_register inclusively; the
+	 * ioremap region is 0x10000 bytes covering offsets 0x0..0xfffc, so
+	 * 0x10000 would read the first unmapped page and panic.
+	 */
+	.max_register	= 0xfffc,
 	.fast_io	= true,
 };
 
