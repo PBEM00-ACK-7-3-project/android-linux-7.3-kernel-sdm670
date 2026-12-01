@@ -862,17 +862,20 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		data |= DSI_CMD_CFG1_INSERT_DCS_COMMAND;
 		dsi_write(msm_host, REG_DSI_CMD_CFG1, data);
 
-		if (cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) {
-			data = dsi_read(msm_host, REG_DSI_CMD_MODE_MDP_CTRL2);
+		data = dsi_read(msm_host, REG_DSI_CMD_MODE_MDP_CTRL2);
 
-			if (cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_3)
-				data |= DSI_CMD_MODE_MDP_CTRL2_BURST_MODE;
+		/*
+		 * The command engine hands the pixel data to the panel in
+		 * burst mode.
+		 */
+		data |= DSI_CMD_MODE_MDP_CTRL2_BURST_MODE;
 
-			if (msm_dsi_host_is_wide_bus_enabled(&msm_host->base))
-				data |= DSI_CMD_MODE_MDP_CTRL2_DATABUS_WIDEN;
+		if (cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+		    cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_3 &&
+		    msm_dsi_host_is_wide_bus_enabled(&msm_host->base))
+			data |= DSI_CMD_MODE_MDP_CTRL2_DATABUS_WIDEN;
 
-			dsi_write(msm_host, REG_DSI_CMD_MODE_MDP_CTRL2, data);
-		}
+		dsi_write(msm_host, REG_DSI_CMD_MODE_MDP_CTRL2, data);
 	}
 
 	dsi_write(msm_host, REG_DSI_CMD_DMA_CTRL,
@@ -1125,6 +1128,23 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL,
 			DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(hdisplay) |
 			DSI_CMD_MDP_STREAM0_TOTAL_V_TOTAL(mode->vdisplay));
+
+		/*
+		 * The horizontal sync timer and the second pixel stream are
+		 * programmed along with the first stream.
+		 */
+		dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL, 0x3FD08);
+
+		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM1_CTRL,
+			DSI_CMD_MDP_STREAM1_CTRL_WORD_COUNT(wc) |
+			DSI_CMD_MDP_STREAM1_CTRL_VIRTUAL_CHANNEL(
+					msm_host->channel) |
+			DSI_CMD_MDP_STREAM1_CTRL_DATA_TYPE(
+					MIPI_DSI_DCS_LONG_WRITE));
+
+		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM1_TOTAL,
+			DSI_CMD_MDP_STREAM1_TOTAL_H_TOTAL(hdisplay) |
+			DSI_CMD_MDP_STREAM1_TOTAL_V_TOTAL(mode->vdisplay));
 	}
 }
 
@@ -1479,6 +1499,7 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 	u32 *temp, data;
 	int i, j = 0, cnt;
 	u32 read_cnt;
+	u32 hw_read_cnt;
 	u8 reg[16];
 	int repeated_bytes = 0;
 	int buf_offset = buf - msm_host->rx_buf;
@@ -1487,6 +1508,17 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 	cnt = (rx_byte + 3) >> 2;
 	if (cnt > 4)
 		cnt = 4; /* 4 x 32 bits registers only */
+
+	/*
+	 * The controller counts the bytes it received from the panel in
+	 * the read back control register, a zero count means that the
+	 * panel did not answer at all.
+	 */
+	hw_read_cnt = dsi_read(msm_host, REG_DSI_RDBK_DATA_CTRL) >> 16;
+	if (!hw_read_cnt) {
+		pr_err("%s: no data read back from the panel\n", __func__);
+		return 0;
+	}
 
 	if (rx_byte == 4)
 		read_cnt = 4;
@@ -1965,6 +1997,25 @@ static int dsi_host_parse_dt(struct msm_dsi_host *msm_host)
 			goto err;
 		}
 	}
+
+	/* Parse optional panel-supplied 12-byte D-PHY timing table. */
+	{
+		u8 dt_timing[12] = { 0 };
+
+		if (of_property_read_u8_array(np,
+				"qcom,mdss-dsi-panel-phy-timings", dt_timing,
+				ARRAY_SIZE(dt_timing)) == 0) {
+			memcpy(msm_dsi->dt_phy_timing, dt_timing,
+			       sizeof(dt_timing));
+			msm_dsi->dt_phy_timing_valid = true;
+		}
+	}
+
+	msm_dsi->te_external = of_property_read_bool(np,
+		"qcom,mdss-dsi-te-using-panel-te");
+	of_property_read_u32(np, "qcom,mdss-dsi-te-sync-height",
+		&msm_dsi->te_sync_height);
+
 	ret = 0;
 
 	if (of_property_present(np, "syscon-sfpb")) {
@@ -2227,7 +2278,6 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 				const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int data_byte, rx_byte, dlen, end;
 	int short_response, diff, pkt_size, ret = 0;
 	char cmd;
@@ -2269,15 +2319,12 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 			return -EINVAL;
 		}
 
-		if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
-			(cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_1)) {
-			/* Clear the RDBK_DATA registers */
-			dsi_write(msm_host, REG_DSI_RDBK_DATA_CTRL,
-					DSI_RDBK_DATA_CTRL_CLR);
-			wmb(); /* make sure the RDBK registers are cleared */
-			dsi_write(msm_host, REG_DSI_RDBK_DATA_CTRL, 0);
-			wmb(); /* release cleared status before transfer */
-		}
+		/* Clear the RDBK_DATA registers */
+		dsi_write(msm_host, REG_DSI_RDBK_DATA_CTRL,
+				DSI_RDBK_DATA_CTRL_CLR);
+		wmb(); /* make sure the RDBK registers are cleared */
+		dsi_write(msm_host, REG_DSI_RDBK_DATA_CTRL, 0);
+		wmb(); /* release cleared status before transfer */
 
 		ret = dsi_cmds2buf_tx(msm_host, msg);
 		if (ret < 0) {
@@ -2530,6 +2577,22 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 	dsi_timing_setup(msm_host, is_bonded_dsi);
 	dsi_sw_reset(msm_host);
+
+	/*
+	 * The panel can require specific DSI clock lane timings.  The
+	 * generic DSI driver derives them from the link rate, so take the
+	 * values from the device tree when they are given.
+	 */
+	{
+		struct device_node *np = msm_host->pdev->dev.of_node;
+		u32 val;
+
+		if (of_property_read_u32(np, "qcom,mdss-dsi-t-clk-pre", &val) == 0)
+			phy_shared_timings->clk_pre = val;
+		if (of_property_read_u32(np, "qcom,mdss-dsi-t-clk-post", &val) == 0)
+			phy_shared_timings->clk_post = val;
+	}
+
 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
 
 	msm_host->power_on = true;

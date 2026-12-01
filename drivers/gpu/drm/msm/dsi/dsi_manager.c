@@ -7,6 +7,7 @@
 
 #include "msm_kms.h"
 #include "dsi.h"
+#include "phy/dsi_phy.h"
 
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1
@@ -126,6 +127,13 @@ static int enable_phy(struct msm_dsi *msm_dsi,
 {
 	struct msm_dsi_phy_clk_request clk_req;
 	bool is_bonded_dsi = IS_BONDED_DSI();
+
+	/* Hand the panel supplied D-PHY timings over to the PHY. */
+	if (msm_dsi->dt_phy_timing_valid && msm_dsi->phy) {
+		memcpy(msm_dsi->phy->dt_timing, msm_dsi->dt_phy_timing,
+		       sizeof(msm_dsi->phy->dt_timing));
+		msm_dsi->phy->dt_timing_valid = true;
+	}
 
 	msm_dsi_host_get_phy_clk_req(msm_dsi->host, &clk_req, is_bonded_dsi);
 
@@ -618,4 +626,16 @@ bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi)
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 {
 	return msm_dsi->te_source;
+}
+
+void msm_dsi_get_te_config(struct msm_dsi *msm_dsi, bool *te_external,
+			   u32 *te_sync_height)
+{
+	if (!msm_dsi)
+		return;
+
+	if (te_external)
+		*te_external = msm_dsi->te_external;
+	if (te_sync_height)
+		*te_sync_height = msm_dsi->te_sync_height;
 }

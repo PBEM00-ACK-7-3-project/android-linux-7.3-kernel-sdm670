@@ -35,9 +35,15 @@ struct msm_dsi {
 	struct drm_device *dev;
 	struct platform_device *pdev;
 
+	/* Optional panel-specific D-PHY lane timings parsed from DT. */
+	u8 dt_phy_timing[12];
+	bool dt_phy_timing_valid;
+
 	struct mipi_dsi_host *host;
 	struct msm_dsi_phy *phy;
 	const char *te_source;
+	bool te_external;
+	u32 te_sync_height;
 
 	struct drm_bridge *next_bridge;
 

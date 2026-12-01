@@ -801,7 +801,25 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 
 	DBG("");
 
-	if (msm_dsi_dphy_timing_calc_v3(timing, clk_req)) {
+	/* Use DT-supplied D-PHY lane timings when provided; still set the
+	 * D-PHY v3.0 byte_intf_clk = byte_clk/2 shared timing flag that
+	 * msm_dsi_dphy_timing_calc_v3() normally populates.
+	 */
+	if (phy->dt_timing_valid) {
+		timing->shared_timings.byte_intf_clk_div_2 = true;
+		timing->hs_halfbyte_en = phy->dt_timing[0];
+		timing->clk_zero       = phy->dt_timing[1];
+		timing->clk_prepare    = phy->dt_timing[2];
+		timing->clk_trail      = phy->dt_timing[3];
+		timing->hs_exit        = phy->dt_timing[4];
+		timing->hs_zero        = phy->dt_timing[5];
+		timing->hs_prepare     = phy->dt_timing[6];
+		timing->hs_trail       = phy->dt_timing[7];
+		timing->hs_rqst        = phy->dt_timing[8];
+		timing->ta_go          = phy->dt_timing[9] & 0x7;
+		timing->ta_sure        = (phy->dt_timing[9] >> 3) & 0x7;
+		timing->ta_get         = phy->dt_timing[10];
+	} else if (msm_dsi_dphy_timing_calc_v3(timing, clk_req)) {
 		DRM_DEV_ERROR(&phy->pdev->dev,
 			"%s: D-PHY timing calculation failed\n", __func__);
 		return -EINVAL;
