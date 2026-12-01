@@ -1,0 +1,57 @@
+/*
+ * USB2 DWC3 & QUSB2 PHY overlay fragments for PBEM00 (SDM670).
+ * All phandle references use symbolic labels resolved via __fixups__.
+ */
+	fragment@73 {
+		target-path = "/soc/ssusb@a600000";
+
+		__overlay__ {
+			compatible = "qcom,snps-dwc3";
+			snps,disable-clk-gating;
+			snps,ref-clock-period-ns = <0x34>;
+			power-domains = <&clock_gcc>, <0x04>;
+			clocks = <&clock_gcc 12>, <&clock_gcc 141>,
+				 <&clock_gcc 3>, <&clock_gcc 145>,
+				 <&clock_gcc 143>;
+			clock-names = "cfg_noc", "core", "iface", "sleep",
+					"mock_utmi";
+			assigned-clocks = <&clock_gcc 143>, <&clock_gcc 141>;
+			assigned-clock-rates = <0x124f800 0x8f0d180>;
+			extcon;
+			usb-role-switch;
+			maximum-speed = "high-speed";
+			vbus-supply = <&pm660l_bob>;
+			USB3_GDSC-supply = <0x00>;
+			interrupts = <0x00 0x85 0x04 0x00 0x82 0x04 0x00 0x1e9 0x04 0x00 0x1e6 0x04 0x00 0x1e8 0x04>;
+			interrupt-names = "dwc_usb3", "pwr_event", "dp_hs_phy_irq", "dm_hs_phy_irq", "ss_phy_irq";
+		};
+	};
+
+	fragment@74 {
+		target-path = "/soc/ssusb@a600000/dwc3@a600000";
+
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@75 {
+		target-path = "/soc/phy@88e2000";
+
+		__overlay__ {
+			vdd-supply = <&pm660l_l1>;
+			vdda-pll-supply = <&pm660_l10>;
+			vdda-phy-dpdm-supply = <&pm660l_l7>;
+			clocks = <&clock_gcc 161>, <&rpmhcc 0>;
+			clock-names = "cfg_ahb", "ref";
+		};
+	};
+
+	fragment@76 {
+		target-path = "/soc/ssusb@a600000";
+
+		__overlay__ {
+			phys = <&usb_qusb2_ml>;
+			phy-names = "usb2-phy";
+		};
+	};
