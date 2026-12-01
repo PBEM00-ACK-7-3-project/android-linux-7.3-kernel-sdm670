@@ -2589,6 +2589,9 @@ static int dpu_encoder_virt_add_phys_encs(
 	else
 		dpu_enc->cur_master = enc;
 
+	enc->te_external = disp_info->te_external;
+	enc->te_sync_height = disp_info->te_sync_height;
+
 	return 0;
 }
 

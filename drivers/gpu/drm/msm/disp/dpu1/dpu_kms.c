@@ -560,6 +560,9 @@ static int dpu_kms_dsi_set_te_source(struct msm_display_info *info,
 	const char *te_source = msm_dsi_get_te_source(dsi);
 	int i;
 
+	msm_dsi_get_te_config(dsi, &info->te_external,
+			      &info->te_sync_height);
+
 	if (!te_source) {
 		info->vsync_source = DPU_VSYNC_SOURCE_GPIO_0;
 		return 0;

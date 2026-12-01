@@ -36,6 +36,8 @@ struct msm_display_info {
 	uint32_t h_tile_instance[MAX_H_TILES_PER_DISPLAY];
 	bool is_cmd_mode;
 	enum dpu_vsync_source vsync_source;
+	bool te_external;
+	uint32_t te_sync_height;
 };
 
 void dpu_encoder_assign_crtc(struct drm_encoder *encoder,
