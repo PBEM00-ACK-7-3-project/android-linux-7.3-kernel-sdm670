@@ -101,6 +101,8 @@ int rmi_initial_reset(struct rmi_device *rmi_dev, void *ctx,
 
 const char *rmi_f01_get_product_ID(struct rmi_function *fn);
 
+int rmi_f01_set_doze_interval(struct rmi_device *rmi_dev, u8 interval);
+
 #ifdef CONFIG_RMI4_F03
 int rmi_f03_overwrite_button(struct rmi_function *fn, unsigned int button,
 			     int value);

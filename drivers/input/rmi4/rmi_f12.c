@@ -10,6 +10,17 @@
 #include "rmi_driver.h"
 #include "rmi_2d_sensor.h"
 
+/* Double-tap wake (DT2W): F12 gesture registers. */
+#define RMI_F12_DATA_REG_GESTURE	4
+#define RMI_F12_CTRL_REG_GESTURE_ENABLE	20
+#define RMI_F12_CTRL_REG_GESTURE_MASK	27
+#define RMI_F12_GESTURE_DTAP		0x03 /* DTAP_DETECT from 4.9 */
+#define RMI_F12_ENABLE_DTAP		0x01 /* CTRL27 gesture mask bit */
+#define RMI_F12_DT2W_DOZE_INTERVAL	3 /* 30ms gesture polling */
+#define RMI_F12_NORMAL_DOZE_INTERVAL	1 /* 10ms normal doze */
+
+int rmi_f12_set_dt2w(struct rmi_function *fn, bool enable);
+
 enum rmi_f12_object_type {
 	RMI_F12_OBJECT_NONE			= 0x00,
 	RMI_F12_OBJECT_FINGER			= 0x01,
@@ -57,6 +68,14 @@ struct f12_data {
 
 	const struct rmi_register_desc_item *data15;
 	u16 data15_offset;
+	const struct rmi_register_desc_item *data4;
+	u16 data4_offset;
+
+	/* DT2W state */
+	bool dt2w_capable;
+	bool dt2w_armed;
+	u16 ctrl20_offset;
+	u16 ctrl27_offset;
 
 	unsigned long irq_mask[];
 };
@@ -253,6 +272,38 @@ static void rmi_f12_process_objects(struct f12_data *f12, u8 *data1, u32 size)
 		rmi_2d_sensor_abs_report(sensor, &sensor->objs[i], i);
 }
 
+/*
+ * Read the F12 Data4 gesture type register (5 bytes on S3706) and report
+ * a KEY_WAKEUP input event for a double tap while the sensor is parked
+ * in doze.  Zero-finger normal operation also flows through here; the
+ * gesture register then holds a stale/spurious type, so only report when
+ * no finger objects were seen in the same report cycle.
+ */
+static void rmi_f12_check_gesture(struct f12_data *f12)
+{
+	struct rmi_2d_sensor *sensor = &f12->sensor;
+	struct rmi_function *fn = sensor->fn;
+	u8 buf[5];
+	int ret;
+
+	if (!f12->dt2w_armed || !f12->data4)
+		return;
+
+	ret = rmi_read_block(fn->rmi_dev,
+			     fn->fd.data_base_addr + f12->data4_offset,
+			     buf, min(sizeof(buf), f12->data4->reg_size));
+	if (ret < 0)
+		return;
+
+	if (buf[0] == RMI_F12_GESTURE_DTAP) {
+		input_report_key(sensor->input, KEY_WAKEUP, 1);
+		input_sync(sensor->input);
+		input_report_key(sensor->input, KEY_WAKEUP, 0);
+		input_sync(sensor->input);
+		dev_dbg(&fn->dev, "DT2W double-tap detected\n");
+	}
+}
+
 static irqreturn_t rmi_f12_attention(int irq, void *ctx)
 {
 	struct rmi_function *fn = ctx;
@@ -269,6 +320,28 @@ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
 		drvdata->attn_data.data += valid_bytes;
 		drvdata->attn_data.size -= valid_bytes;
 	} else {
+		/*
+		 * Variable-length read: while DT2W is armed the sensor is
+		 * in doze and emits no finger objects; read just the
+		 * gesture register instead of the full packet (the IC
+		 * raises the gesture IRQ before any Data1 content).
+		 */
+		if (f12->dt2w_armed && f12->data4) {
+			retval = rmi_read_block(rmi_dev,
+					f12->data_addr + f12->data4_offset,
+					sensor->data_pkt,
+					min_t(size_t, sensor->pkt_size,
+					      f12->data4->reg_size));
+			if (retval < 0) {
+				dev_err(&fn->dev,
+					"Failed to read gesture data. Code: %d.\n",
+					retval);
+				return IRQ_RETVAL(retval);
+			}
+			rmi_f12_check_gesture(f12);
+			return IRQ_HANDLED;
+		}
+
 		retval = rmi_read_block(rmi_dev, f12->data_addr,
 					sensor->data_pkt, sensor->pkt_size);
 		if (retval < 0) {
@@ -339,6 +412,57 @@ static int rmi_f12_update_dribble(struct rmi_function *fn, struct f12_data *f12)
 	return 0;
 }
 
+/*
+ * Arm or disarm double-tap wake.  CTRL20 byte[2] bit1 enables the wake
+ * gesture engine, CTRL27 subpacket 0 is the gesture-type mask
+ * (ENABLE_DTAP = 0x01).  While armed the sensor must be in doze (F01
+ * doze interval 30ms, set by the transport driver's panel follower).
+ * While disarmed the gesture engine is off and Data4 goes stale.
+ */
+int rmi_f12_set_dt2w(struct rmi_function *fn, bool enable)
+{
+	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
+	u8 buf[3];
+	u8 mask;
+	int ret;
+
+	if (!f12->dt2w_capable)
+		return 0;
+
+	ret = rmi_read_block(fn->rmi_dev,
+			     fn->fd.control_base_addr + f12->ctrl20_offset,
+			     buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	if (enable)
+		buf[2] |= 0x02;
+	else
+		buf[2] &= ~0x02;
+
+	ret = rmi_write_block(fn->rmi_dev,
+			      fn->fd.control_base_addr + f12->ctrl20_offset,
+			      buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	mask = enable ? RMI_F12_ENABLE_DTAP : 0x00;
+	ret = rmi_write(fn->rmi_dev,
+			fn->fd.control_base_addr + f12->ctrl27_offset, mask);
+	if (ret)
+		return ret;
+
+	f12->dt2w_armed = enable;
+
+	if (enable)
+		ret = rmi_f01_set_doze_interval(fn->rmi_dev,
+						RMI_F12_DT2W_DOZE_INTERVAL);
+	else
+		ret = rmi_f01_set_doze_interval(fn->rmi_dev,
+						RMI_F12_NORMAL_DOZE_INTERVAL);
+	return ret;
+}
+
 static int rmi_f12_write_control_regs(struct rmi_function *fn)
 {
 	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
@@ -373,6 +497,9 @@ static int rmi_f12_config(struct rmi_function *fn)
 	if (ret)
 		dev_warn(&fn->dev,
 			 "Failed to write F12 control registers: %d\n", ret);
+
+	if (f12->dt2w_capable && device_may_wakeup(&fn->rmi_dev->dev))
+		rmi_f12_set_dt2w(fn, true);
 
 	return 0;
 }
@@ -520,6 +647,11 @@ static int rmi_f12_probe(struct rmi_function *fn)
 				sensor->report_rel = 1;
 			break;
 
+		case 4:
+			f12->data4 = item;
+			f12->data4_offset = data_offset;
+			break;
+
 		case 15:
 			f12->data15 = item;
 			f12->data15_offset = data_offset;
@@ -550,6 +682,26 @@ static int rmi_f12_probe(struct rmi_function *fn)
 	ret = rmi_2d_sensor_configure_input(fn, sensor);
 	if (ret)
 		return ret;
+
+	/*
+	 * DT2W: resolve the gesture control register offsets once.  Both
+	 * registers must exist; otherwise double-tap wake stays disabled
+	 * and the sysfs wakeup knob becomes a no-op.
+	 */
+	if (rmi_get_register_desc_item(&f12->control_reg_desc,
+				       RMI_F12_CTRL_REG_GESTURE_ENABLE) &&
+	    rmi_get_register_desc_item(&f12->control_reg_desc,
+				       RMI_F12_CTRL_REG_GESTURE_MASK) &&
+	    f12->data4) {
+		f12->ctrl20_offset = rmi_register_desc_calc_reg_offset(
+			&f12->control_reg_desc, RMI_F12_CTRL_REG_GESTURE_ENABLE);
+		f12->ctrl27_offset = rmi_register_desc_calc_reg_offset(
+			&f12->control_reg_desc, RMI_F12_CTRL_REG_GESTURE_MASK);
+		f12->dt2w_capable = true;
+	}
+
+	if (!f12->dt2w_capable)
+		dev_dbg(&fn->dev, "DT2W not available on this sensor\n");
 
 	return 0;
 }

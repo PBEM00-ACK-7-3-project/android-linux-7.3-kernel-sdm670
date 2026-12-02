@@ -679,6 +679,32 @@ static int rmi_f01_resume(struct rmi_function *fn)
 	return 0;
 }
 
+/*
+ * rmi_f01_set_doze_interval - set the F01 doze interval from DT2W code.
+ *
+ * The F01 doze interval register sits after the interrupt control
+ * registers, so its address is only known once the F01 probe has parsed
+ * the query bits.  This walks the current F01 instance for the caller.
+ *
+ * Returns zero on success or a negative errno when the sensor does not
+ * expose an adjustable doze interval.
+ */
+int rmi_f01_set_doze_interval(struct rmi_device *rmi_dev, u8 interval)
+{
+	struct rmi_driver_data *drvdata = dev_get_drvdata(&rmi_dev->dev);
+	struct rmi_function *fn = drvdata->f01_container;
+	struct f01_data *f01;
+
+	if (!fn)
+		return -ENODEV;
+	f01 = dev_get_drvdata(&fn->dev);
+	if (!f01 || !f01->properties.has_adjustable_doze)
+		return -ENODEV;
+
+	return rmi_write(rmi_dev, f01->doze_interval_addr, interval);
+}
+EXPORT_SYMBOL_GPL(rmi_f01_set_doze_interval);
+
 static irqreturn_t rmi_f01_attention(int irq, void *ctx)
 {
 	struct rmi_function *fn = ctx;

@@ -351,6 +351,8 @@ static int rmi_driver_set_input_params(struct rmi_device *rmi_dev,
 	input->name = SYNAPTICS_INPUT_DEVICE_NAME;
 	input->id.vendor  = SYNAPTICS_VENDOR_ID;
 	input->id.bustype = BUS_RMI;
+	/* DT2W gestures (F12 CTRL27) are reported through this device. */
+	input_set_capability(input, EV_KEY, KEY_WAKEUP);
 	return 0;
 }
 
