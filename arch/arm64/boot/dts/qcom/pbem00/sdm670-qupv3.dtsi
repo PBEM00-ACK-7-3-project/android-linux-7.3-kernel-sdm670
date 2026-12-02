@@ -23,7 +23,6 @@
 
 		iommu_qupv3_0_geni_se_cb: qcom,iommu_qupv3_0_geni_se_cb {
 			compatible = "qcom,qupv3-geni-se-cb";
-			iommus = <&apps_smmu 0x003 0x0>;
 		};
 	};
 
@@ -391,7 +390,6 @@
 
 		iommu_qupv3_1_geni_se_cb: qcom,iommu_qupv3_1_geni_se_cb {
 			compatible = "qcom,qupv3-geni-se-cb";
-			iommus = <&apps_smmu 0x6c3 0x0>;
 		};
 	};
 
