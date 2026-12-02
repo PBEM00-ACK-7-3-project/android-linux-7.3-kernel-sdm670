@@ -19,8 +19,9 @@
  * No interconnects and no rpmhpd on the SE: of_icc_get() returns NULL and the
  * icc_* helpers no-op (same effective behaviour as the CLO driver, which ran
  * off the legacy msm-bus votes), and CX stays on through the TLMM/QUP AHB
- * domain.  FIFO mode is selected by the absence of dmas (GPI-DMA fallback is
- * the documented contingency if GENI_IF_DISABLE_RO shows the fuse set).
+ * domain.  SE9 ships GPI-DMA-only: live boot shows GENI_IF_DISABLE_RO with
+ * FIFO_IF_DISABLE set, and the stock CLO node carries the matching gpi_dma1
+ * dmas — so this node does too (zero dmas here fails probe with -ENODEV).
  */
 
 #undef GCC_QUPV3_WRAP1_S1_CLK
@@ -49,6 +50,11 @@
 		pinctrl-0 = <&qupv3_se9_i2c_active>;
 		pinctrl-1 = <&qupv3_se9_i2c_sleep>;
 		interrupts = <GIC_SPI 354 IRQ_TYPE_LEVEL_HIGH>;
+		/* 5-cell CLO form (chid, seid, proto, fifo-thr, ev-hint);
+		 * 7.3 gpi xlate only reads the first 3 (proto 3 = I2C). */
+		dmas = <&gpi_dma1 0 1 3 64 0>,
+		       <&gpi_dma1 1 1 3 64 0>;
+		dma-names = "tx", "rx";
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
