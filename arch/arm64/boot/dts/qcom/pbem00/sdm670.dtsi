@@ -3161,3 +3161,7 @@
 /* Upstream-form display + GPU. Kept last so its clock-index restore
  * block cannot leak into other nodes. */
 #include "sdm670-oppo-pbem00-display.dtsi"
+
+/* Upstream-form touch chain. Included after the display dtsi so its
+ * QUPv1 clock-index restore block also cannot leak into other nodes. */
+#include "sdm670-oppo-pbem00-touch.dtsi"
