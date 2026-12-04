@@ -21,6 +21,7 @@
 struct pmic_typec_resources {
 	const struct pmic_typec_pdphy_resources	*pdphy_res;
 	const struct pmic_typec_port_resources	*port_res;
+	bool					smb2_port;
 };
 
 static int qcom_pmic_typec_init(struct tcpc_dev *tcpc)
@@ -36,7 +37,7 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	const struct pmic_typec_resources *res;
 	struct regmap *regmap;
 	struct auxiliary_device *bridge_dev;
-	u32 base;
+	u32 base, addr_cells, size_cells;
 	int ret;
 
 	res = of_device_get_match_data(dev);
@@ -56,17 +57,34 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	/*
+	 * Each reg entry spans address-cells + size-cells u32 slots: one
+	 * on pm8150b (1/0), two on the CLO PM660 node (2/0, written as
+	 * base+size pairs). Reading the second base at a hardcoded index
+	 * 1 would grab the size slot of the first entry on PM660 and point
+	 * the PDPHY at REVID.
+	 */
+	addr_cells = of_n_addr_cells(np);
+	size_cells = of_n_size_cells(np);
+
 	ret = of_property_read_u32_index(np, "reg", 0, &base);
 	if (ret)
 		return ret;
 
-	ret = qcom_pmic_typec_port_probe(pdev, tcpm,
-					 res->port_res, regmap, base);
+	if (res->smb2_port)
+		ret = qcom_pmic_typec_port_smb2_probe(pdev, tcpm,
+						      res->port_res, regmap,
+						      base);
+	else
+		ret = qcom_pmic_typec_port_probe(pdev, tcpm,
+						 res->port_res, regmap, base);
 	if (ret)
 		return ret;
 
 	if (res->pdphy_res) {
-		ret = of_property_read_u32_index(np, "reg", 1, &base);
+		ret = of_property_read_u32_index(np, "reg",
+						 addr_cells + size_cells,
+						 &base);
 		if (ret)
 			return ret;
 
@@ -144,9 +162,17 @@ static const struct pmic_typec_resources pmi632_typec_res = {
 	.port_res = &pm8150b_port_res,
 };
 
+/* PM660 SMB2: separate port register family, calibrated PDPHY */
+static const struct pmic_typec_resources pm660_typec_res = {
+	.pdphy_res = &pm660_pdphy_res,
+	.port_res = &smb2_port_res,
+	.smb2_port = true,
+};
+
 static const struct of_device_id qcom_pmic_typec_table[] = {
 	{ .compatible = "qcom,pm8150b-typec", .data = &pm8150b_typec_res },
 	{ .compatible = "qcom,pmi632-typec", .data = &pmi632_typec_res },
+	{ .compatible = "qcom,pm660-typec", .data = &pm660_typec_res },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, qcom_pmic_typec_table);
