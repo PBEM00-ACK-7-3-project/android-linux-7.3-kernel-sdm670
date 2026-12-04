@@ -1643,6 +1643,18 @@ static int geni_se_probe(struct platform_device *pdev)
 			dev_err(dev, "Err getting clks %d\n", ret);
 			return ret;
 		}
+
+		/* PBEM00: hold the wrapper AHB clocks always-on (CLO kept them
+		 * enabled).  Every SE runtime suspend gates the shared
+		 * m/s_ahb through geni_se_clks_off(), and the bootloader
+		 * earlycon on SE12 has no clock reference of its own - once
+		 * the wrapper clocks drop, the next console write stalls the
+		 * bus and the whole machine goes silent. */
+		ret = clk_bulk_prepare_enable(wrapper->num_clks, wrapper->clks);
+		if (ret) {
+			dev_err(dev, "Err enabling clks %d\n", ret);
+			return ret;
+		}
 	}
 
 	dev_set_drvdata(dev, wrapper);
