@@ -157,6 +157,7 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
 	struct bq27xxx_device_info *di;
+	const char *psy_name = NULL;
 	int ret;
 	char *name;
 	long num;
@@ -183,6 +184,20 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	di->chip = id->driver_data;
 	di->name = name;
 
+	/* Devices wired onto a shared fast-charge bus keep their factory
+	 * gauge model sealed and name themselves for the OS aggregator. */
+	if (device_property_read_bool(&client->dev, "ti,read-only-config"))
+		di->read_only_cfg = true;
+	device_property_read_u32(&client->dev, "ti,poll-interval-sec",
+				 &di->poll_interval_sec);
+	device_property_read_string(&client->dev, "power-supply-name",
+				    &psy_name);
+	if (psy_name) {
+		di->name = devm_kstrdup(&client->dev, psy_name, GFP_KERNEL);
+		if (!di->name)
+			return -ENOMEM;
+	}
+
 	di->bus.read = bq27xxx_battery_i2c_read;
 	di->bus.write = bq27xxx_battery_i2c_write;
 	di->bus.read_bulk = bq27xxx_battery_i2c_bulk_read;
@@ -192,8 +207,9 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	/* Schedule a polling after about 1 min */
-	schedule_delayed_work(&di->work, 60 * HZ);
+	/* Schedule a poll after about 1 min, or the DT override */
+	schedule_delayed_work(&di->work,
+			      (di->poll_interval_sec ?: 60) * HZ);
 
 	i2c_set_clientdata(client, di);
 

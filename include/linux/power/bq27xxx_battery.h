@@ -51,6 +51,9 @@ struct bq27xxx_reg_cache {
 	int flags;
 };
 
+/* Covers the widest per-chip register index table; must stay >= BQ27XXX_REG_MAX. */
+#define BQ27XXX_REG_CACHE_MAX	32
+
 struct bq27xxx_device_info {
 	struct device *dev;
 	enum bq27xxx_chip chip;
@@ -63,7 +66,12 @@ struct bq27xxx_device_info {
 	int charge_design_full;
 	int voltage_min_design;
 	int voltage_max_design;
+	int status_hint;
 	bool removed;
+	bool read_only_cfg;
+	unsigned int poll_interval_sec;
+	bool bus_locked;
+	int raw_cache[BQ27XXX_REG_CACHE_MAX];
 	unsigned long last_update;
 	union power_supply_propval last_status;
 	struct delayed_work work;
@@ -76,6 +84,9 @@ struct bq27xxx_device_info {
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
+void bq27xxx_battery_set_status_hint(struct bq27xxx_device_info *di, int status);
+void bq27xxx_set_bus_access(struct bq27xxx_device_info *di, bool allow);
+void bq27xxx_force_refresh(struct bq27xxx_device_info *di);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
 
 #endif

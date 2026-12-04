@@ -1155,10 +1155,16 @@ static inline int bq27xxx_read(struct bq27xxx_device_info *di, int reg_index,
 	if (!di || di->regs[reg_index] == INVALID_REG_ADDR)
 		return -EINVAL;
 
+	/* While the fast-charge MCU owns the bus, serve the last raw sample. */
+	if (di->bus_locked)
+		return di->raw_cache[reg_index];
+
 	ret = di->bus.read(di, di->regs[reg_index], single);
 	if (ret < 0)
 		dev_dbg(di->dev, "failed to read register 0x%02x (index %d)\n",
 			di->regs[reg_index], reg_index);
+	else if (reg_index < BQ27XXX_REG_CACHE_MAX)
+		di->raw_cache[reg_index] = ret;
 
 	return ret;
 }
@@ -1173,6 +1179,9 @@ static inline int bq27xxx_write(struct bq27xxx_device_info *di, int reg_index,
 
 	if (!di->bus.write)
 		return -EOPNOTSUPP;
+
+	if (di->bus_locked)
+		return 0;
 
 	ret = di->bus.write(di, di->regs[reg_index], value, single);
 	if (ret < 0)
@@ -1193,6 +1202,9 @@ static inline int bq27xxx_read_block(struct bq27xxx_device_info *di, int reg_ind
 	if (!di->bus.read_bulk)
 		return -EOPNOTSUPP;
 
+	if (di->bus_locked)
+		return 0;
+
 	ret = di->bus.read_bulk(di, di->regs[reg_index], data, len);
 	if (ret < 0)
 		dev_dbg(di->dev, "failed to read_bulk register 0x%02x (index %d)\n",
@@ -1201,8 +1213,8 @@ static inline int bq27xxx_read_block(struct bq27xxx_device_info *di, int reg_ind
 	return ret;
 }
 
-static inline int bq27xxx_write_block(struct bq27xxx_device_info *di, int reg_index,
-				      u8 *data, int len)
+static inline int bq27xxx_write_block(struct bq27xxx_device_info *di,
+				      int reg_index, u8 *data, int len)
 {
 	int ret;
 
@@ -1211,6 +1223,9 @@ static inline int bq27xxx_write_block(struct bq27xxx_device_info *di, int reg_in
 
 	if (!di->bus.write_bulk)
 		return -EOPNOTSUPP;
+
+	if (di->bus_locked)
+		return 0;
 
 	ret = di->bus.write_bulk(di, di->regs[reg_index], data, len);
 	if (ret < 0)
@@ -1899,24 +1914,38 @@ static int bq27xxx_battery_current_and_status(
 		val_curr->intval = curr;
 
 	if (val_status) {
-		if (bq27xxx_battery_is_full(di, flags))
+		if (di->status_hint >= 0) {
+			/* an aggregator (fast charge session, soft full)
+			 * overrides the current-sign derivation */
+			val_status->intval = di->status_hint;
+		} else if (bq27xxx_battery_is_full(di, flags)) {
 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
-		else if (curr > 0)
+		} else if (curr > 0) {
 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
-		else if (curr < 0)
+		} else if (curr < 0) {
 			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else
+		} else {
 			val_status->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		}
 	}
 
 	return 0;
 }
+
+static void bq27xxx_battery_reschedule(struct bq27xxx_device_info *di);
 
 static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 {
 	union power_supply_propval status = di->last_status;
 	struct bq27xxx_reg_cache cache = {0, };
 	bool has_singe_flag = di->opts & BQ27XXX_O_ZERO;
+
+	/* Bus owned by the fast-charge MCU: keep the cache, only rearm
+	 * the poll timer so no transfer is ever issued. */
+	if (di->bus_locked) {
+		bq27xxx_battery_reschedule(di);
+		return;
+	}
 
 	cache.flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, has_singe_flag);
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
@@ -1944,8 +1973,7 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 
 	di->last_update = jiffies;
 
-	if (!di->removed && poll_interval > 0)
-		mod_delayed_work(system_percpu_wq, &di->work, poll_interval * HZ);
+	bq27xxx_battery_reschedule(di);
 }
 
 void bq27xxx_battery_update(struct bq27xxx_device_info *di)
@@ -1955,6 +1983,55 @@ void bq27xxx_battery_update(struct bq27xxx_device_info *di)
 	mutex_unlock(&di->lock);
 }
 EXPORT_SYMBOL_GPL(bq27xxx_battery_update);
+
+static void bq27xxx_battery_reschedule(struct bq27xxx_device_info *di)
+{
+	unsigned int interval = di->poll_interval_sec;
+
+	if (!di->removed) {
+		if (!interval)
+			interval = poll_interval;
+		if (interval > 0)
+			mod_delayed_work(system_percpu_wq, &di->work,
+					 interval * HZ);
+	}
+}
+
+/*
+ * Let an aggregator (main charger driver) override the current-sign status
+ * derivation, e.g. soft full while the tail current trickles, or not
+ * charging while the userspace inhibit vote is held. -1 clears the hint.
+ */
+void bq27xxx_battery_set_status_hint(struct bq27xxx_device_info *di,
+				     int status)
+{
+	if (!di)
+		return;
+
+	mutex_lock(&di->lock);
+	di->status_hint = status;
+	mutex_unlock(&di->lock);
+	power_supply_changed(di->bat);
+}
+EXPORT_SYMBOL_GPL(bq27xxx_battery_set_status_hint);
+
+/*
+ * Fast-charge MCU bus arbitration: while the MCU polls this gauge over the
+ * same segment, every register access is served from the last raw sample and
+ * the polling worker skips the bus entirely.
+ */
+void bq27xxx_set_bus_access(struct bq27xxx_device_info *di, bool allow)
+{
+	di->bus_locked = !allow;
+}
+EXPORT_SYMBOL_GPL(bq27xxx_set_bus_access);
+
+/* Reopen the bus: pull a fresh full sample right away. */
+void bq27xxx_force_refresh(struct bq27xxx_device_info *di)
+{
+	bq27xxx_battery_update(di);
+}
+EXPORT_SYMBOL_GPL(bq27xxx_force_refresh);
 
 static void bq27xxx_battery_poll(struct work_struct *work)
 {
@@ -2234,6 +2311,8 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	};
 	int ret;
 
+	BUILD_BUG_ON(BQ27XXX_REG_MAX > BQ27XXX_REG_CACHE_MAX);
+
 	INIT_DELAYED_WORK(&di->work, bq27xxx_battery_poll);
 	ret = devm_mutex_init(di->dev, &di->lock);
 	if (ret)
@@ -2260,7 +2339,10 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 		return dev_err_probe(di->dev, PTR_ERR(di->bat),
 				     "failed to register battery\n");
 
-	bq27xxx_battery_settings(di);
+	/* A sealed gauge with factory-only calibration data must never be
+	 * unsealed: skip the whole data-memory rewrite path. */
+	if (!di->read_only_cfg)
+		bq27xxx_battery_settings(di);
 	bq27xxx_battery_update(di);
 
 	mutex_lock(&bq27xxx_list_lock);
