@@ -6,20 +6,33 @@
  *
  * This driver is for the switch-mode battery charger and boost
  * hardware found in pmi8998 and related PMICs.
+ *
+ * PBEM00 (PM660) hardening: the battery temperature lives on an external
+ * BQ27411 gauge, so the hardware JEITA/termination cannot see the cell.
+ * Termination and recharge are moved to software (8-band JEITA over the
+ * gauge readings, soft full at Vsw with <=180mA tail, auto recharge at
+ * Vfloat-100mV), the input is 5V-only, OTG boost gets the soft-start
+ * workaround ladder, and a battery-side aggregation extension plus the
+ * userspace control knobs are published on the "battery" supply.
  */
 
 #include <linux/bits.h>
 #include <linux/devm-helpers.h>
+#include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/power/bq27xxx_battery.h>
+#include <linux/power/qcom_smbx_ext.h>
 #include <linux/regmap.h>
+#include <linux/regulator/driver.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -56,8 +69,17 @@
 #define HOT_SL_ADC_BIT					BIT(1)
 #define COLD_SL_ADC_BIT					BIT(0)
 
+#define BATTERY_CHARGER_STATUS_8			0x0E
+#define PRE_TERM_BIT					BIT(2)
+
 #define CHARGING_ENABLE_CMD				0x42
 #define CHARGING_ENABLE_CMD_BIT				BIT(0)
+
+#define CHARGER_ENABLE_CFG				0x52
+#define CHG_ENB_TIMEOUT_SETTING_BIT			BIT(1)
+
+#define CFG_REG						0x53
+#define CFG_REG_CUSTOM_MASK				BIT(6)
 
 #define CHGR_CFG2					0x51
 #define CHG_EN_SRC_BIT					BIT(7)
@@ -74,6 +96,9 @@
 
 #define FAST_CHARGE_CURRENT_CFG				0x61
 #define FAST_CHARGE_CURRENT_SETTING_MASK		GENMASK(7, 0)
+
+#define TCCC_CHARGE_CURRENT_TERMINATION_CFG		0x63
+#define TCCC_CHARGE_CURRENT_TERMINATION_SETTING_MASK	GENMASK(3, 0)
 
 #define FLOAT_VOLTAGE_CFG				0x70
 #define FLOAT_VOLTAGE_SETTING_MASK			GENMASK(7, 0)
@@ -101,6 +126,14 @@
 #define USBIN_LT_3P6V_RT_STS_BIT			BIT(1)
 #define USBIN_COLLAPSE_RT_STS_BIT			BIT(0)
 
+#define OTG_STATUS					0x109
+#define BOOST_SOFTSTART_DONE_BIT			BIT(3)
+#define OTG_STATE_MASK					GENMASK(2, 0)
+#define OTG_STATE_ENABLED				0x2
+
+#define OTG_CMD						0x140
+#define OTG_EN_BIT					BIT(0)
+
 #define OTG_CFG						0x153
 #define OTG_RESERVED_MASK				GENMASK(7, 6)
 #define DIS_OTG_ON_TLIM_BIT				BIT(5)
@@ -109,6 +142,10 @@
 #define ENABLE_OTG_IN_DEBUG_MODE_BIT			BIT(2)
 #define OTG_EN_SRC_CFG_BIT				BIT(1)
 #define CONCURRENT_MODE_CFG_BIT				BIT(0)
+
+#define OTG_CURRENT_LIMIT_CFG				0x152
+#define OTG_CURRENT_LIMIT_MASK				GENMASK(2, 0)
+#define OTG_CURRENT_LIMIT_STEP_UA			250000
 
 #define OTG_ENG_OTG_CFG					0x1C0
 #define ENG_BUCKBOOST_HALT1_8_MODE_BIT			BIT(0)
@@ -136,6 +173,9 @@
 
 #define USBIN_CMD_IL					0x340
 #define USBIN_SUSPEND_BIT				BIT(0)
+
+#define CMD_HVDCP_2					0x343
+#define RESTART_AICL_BIT				BIT(7)
 
 #define TYPE_C_STATUS_1					0x30B
 #define UFP_TYPEC_MASK					GENMASK(7, 5)
@@ -220,6 +260,9 @@
 #define EN_TRYSINK_MODE_BIT				BIT(2)
 #define EN_LEGACY_CABLE_DETECTION_BIT			BIT(1)
 #define ALLOW_PD_DRING_UFP_TCCDB_BIT			BIT(0)
+
+#define USBIN_ADAPTER_ALLOW_CFG				0x360
+#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
 
 #define USBIN_OPTIONS_1_CFG				0x362
 #define CABLE_R_SEL_BIT					BIT(7)
@@ -336,6 +379,9 @@
 #define AICL_RERUN_TIME_CFG				0x661
 #define AICL_RERUN_TIME_MASK				GENMASK(1, 0)
 
+#define THERMREG_SRC_CFG				0x670
+#define THERMREG_SRC_CFG_MASK				GENMASK(2, 0)
+
 #define STAT_CFG					0x690
 #define STAT_SW_OVERRIDE_VALUE_BIT			BIT(7)
 #define STAT_SW_OVERRIDE_CFG_BIT			BIT(6)
@@ -352,6 +398,26 @@
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR				25000
+
+/* 5V-only board: the VBUS rail feeds PM660 USBIN and the VOOC front end
+ * in parallel, no voltage above 5V may ever be requested. */
+#define PM660_HV_THRESHOLD_UV				5800000
+
+/* OTG boost soft-start workaround ladder */
+#define OTG_WA_LEVELS_MAX				4
+#define OTG_WA_RETRY_MAX				15
+#define OTG_WA_MIN_DELAY_US				2000
+#define OTG_WA_MAX_DELAY_US				9000
+
+/* ship mode: 5 pulses of the ship pin, 3ms per phase */
+#define SHIP_MODE_PULSE_COUNT				5
+#define SHIP_MODE_PULSE_MS				3
+
+/* soft full: 5 consecutive 5s samples inside the window, <=180mA tail */
+#define SW_FULL_SAMPLE_COUNT				5
+#define SW_TERM_CURRENT_UA				180000
+#define SW_RECHARGE_COUNT				3
+#define JEITA_POLL_MS					5000
 /* clang-format on */
 
 enum charger_status {
@@ -369,6 +435,41 @@ struct smb_init_register {
 	u16 addr;
 	u8 mask;
 	u8 val;
+};
+
+/*
+ * Soft JEITA over the external gauge: temp in 0.1degC, fv/fcc applied
+ * through the JEITA vote, zones 0/7 hard-disable charging. The cool band
+ * raises the current back to the design value while the cell is still
+ * below 4.18V and tapers above it.
+ */
+struct smb_jeita_zone {
+	int temp_min;		/* inclusive, 0.1degC */
+	int temp_max;		/* exclusive, 0.1degC */
+	int fv_mv;
+	int fcc_ua;
+	int fcc_ua_below_4v18;
+	int vsw_mv;		/* soft full threshold, 0 = charging forbidden */
+	const char *name;
+};
+
+static const struct smb_jeita_zone smb_jeita_zones[] = {
+	{ .temp_min = INT_MIN,  .temp_max = -200, .fv_mv = 0,    .fcc_ua = 0,
+	  .fcc_ua_below_4v18 = 0,       .vsw_mv = 0,    .name = "cold" },
+	{ .temp_min = -200,     .temp_max = 0,    .fv_mv = 3980, .fcc_ua = 330000,
+	  .fcc_ua_below_4v18 = 330000,  .vsw_mv = 3930, .name = "cold_charge" },
+	{ .temp_min = 0,        .temp_max = 500,  .fv_mv = 4385, .fcc_ua = 510000,
+	  .fcc_ua_below_4v18 = 510000,  .vsw_mv = 4320, .name = "little_cold" },
+	{ .temp_min = 500,      .temp_max = 1200, .fv_mv = 4385, .fcc_ua = 1620000,
+	  .fcc_ua_below_4v18 = 2200000, .vsw_mv = 4320, .name = "cool" },
+	{ .temp_min = 1200,     .temp_max = 1600, .fv_mv = 4385, .fcc_ua = 2200000,
+	  .fcc_ua_below_4v18 = 2200000, .vsw_mv = 4320, .name = "little_cool" },
+	{ .temp_min = 1600,     .temp_max = 4800, .fv_mv = 4385, .fcc_ua = 2200000,
+	  .fcc_ua_below_4v18 = 2200000, .vsw_mv = 4320, .name = "normal" },
+	{ .temp_min = 4800,     .temp_max = 5300, .fv_mv = 4130, .fcc_ua = 850000,
+	  .fcc_ua_below_4v18 = 850000,  .vsw_mv = 4080, .name = "warm" },
+	{ .temp_min = 5300,     .temp_max = INT_MAX, .fv_mv = 0,  .fcc_ua = 0,
+	  .fcc_ua_below_4v18 = 0,       .vsw_mv = 0,    .name = "overheat" },
 };
 
 /**
@@ -398,8 +499,55 @@ struct smb_chip {
 
 	struct iio_channel *usb_in_i_chan;
 	struct iio_channel *usb_in_v_chan;
+	struct iio_channel *chg_temp_chan;
 
 	struct power_supply *chg_psy;
+
+	/* ---- board configuration ---- */
+	bool is_pm660;
+	bool typec_port_linked;		/* DT qcom,typec-port present */
+	struct gpio_desc *ship_gpio;
+	struct gpio_desc *shortc_gpio;
+	bool ship_mode_requested;
+	bool shortc_fault;
+
+	/* ---- multi-voter charge parameter aggregation ---- */
+	struct mutex vote_lock;		/* votes + register application */
+	bool icl_voted[SMBX_VOTER_MAX];
+	int icl_ua[SMBX_VOTER_MAX];
+	bool fcc_voted[SMBX_VOTER_MAX];
+	int fcc_ua[SMBX_VOTER_MAX];
+	bool fv_voted[SMBX_VOTER_MAX];
+	int fv_uv[SMBX_VOTER_MAX];
+	bool chg_disable_voted[SMBX_VOTER_MAX];
+	bool suspend_voted[SMBX_VOTER_MAX];
+	bool input_suspend;
+	bool charging_enabled;
+
+	/* ---- soft JEITA / soft full ---- */
+	struct delayed_work jeita_work;
+	int jeita_zone;
+	bool sw_full;
+	int sw_full_count;
+	int recharge_count;
+	int bat_ov_count;
+	int preterm_count;
+	bool last_status_full;
+	struct power_supply *batt_psy;
+	struct bq27xxx_device_info *bq_di;
+
+	/* ---- userspace battery extension ---- */
+	struct delayed_work ext_retry_work;
+	bool ext_registered;
+
+	/* ---- short circuit protection ---- */
+	struct delayed_work shortc_work;
+
+	/* ---- OTG boost (smb2-vbus) / VCONN (smb2-vconn) ---- */
+	struct regulator_dev *vbus_rdev;
+	struct regulator_dev *vconn_rdev;
+	struct mutex otg_lock;
+	bool otg_enabled;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -414,12 +562,172 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 };
 
+/* ---- register helpers ---- */
+
+static int smb_read(struct smb_chip *chip, unsigned int addr, unsigned int *val)
+{
+	return regmap_read(chip->regmap, chip->base + addr, val);
+}
+
+static int smb_write(struct smb_chip *chip, unsigned int addr, unsigned int val)
+{
+	return regmap_write(chip->regmap, chip->base + addr, val);
+}
+
+static int smb_update_bits(struct smb_chip *chip, unsigned int addr,
+			   unsigned int mask, unsigned int val)
+{
+	return regmap_update_bits(chip->regmap, chip->base + addr, mask, val);
+}
+
+/* ---- multi-voter aggregation ---- */
+
+static int smb_apply_icl(struct smb_chip *chip, int ua)
+{
+	unsigned int val_raw;
+
+	if (ua > 4800000)
+		ua = 4800000;
+	if (ua < 0)
+		ua = 0;
+	val_raw = ua / CURRENT_SCALE_FACTOR;
+
+	return smb_write(chip, USBIN_CURRENT_LIMIT_CFG, val_raw);
+}
+
+static int smb_apply_fcc(struct smb_chip *chip, int ua)
+{
+	unsigned int val_raw;
+
+	if (ua < 0)
+		ua = 0;
+	if (ua > 4500000)
+		ua = 4500000;
+	val_raw = ua / CURRENT_SCALE_FACTOR;
+
+	return smb_update_bits(chip, FAST_CHARGE_CURRENT_CFG,
+			       FAST_CHARGE_CURRENT_SETTING_MASK, val_raw);
+}
+
+/* Vendor grid: 3487500uV + 7500uV*n, integer division matches the vendor
+ * setter (4385mV lands on the 4380mV grid point, no +1 overshoot). */
+static int smb_apply_fv(struct smb_chip *chip, int uv)
+{
+	int val_raw;
+
+	if (uv < 3487500)
+		uv = 3487500;
+	if (uv > 4920000)
+		uv = 4920000;
+	val_raw = (uv - 3487500) / 7500;
+
+	return smb_update_bits(chip, FLOAT_VOLTAGE_CFG,
+			       FLOAT_VOLTAGE_SETTING_MASK, val_raw);
+}
+
+static bool smb_charge_allowed(struct smb_chip *chip)
+{
+	bool chg_en = true;
+	int i;
+
+	for (i = 0; i < SMBX_VOTER_MAX; i++)
+		if (chip->chg_disable_voted[i])
+			chg_en = false;
+
+	return chg_en && !chip->sw_full && !chip->shortc_fault;
+}
+
+static int smb_apply_votes(struct smb_chip *chip)
+{
+	bool suspend = chip->input_suspend;
+	int icl = INT_MAX, fcc = INT_MAX, fv = INT_MAX;
+	int i, rc;
+
+	for (i = 0; i < SMBX_VOTER_MAX; i++) {
+		if (chip->icl_voted[i])
+			icl = min(icl, chip->icl_ua[i]);
+		if (chip->fcc_voted[i])
+			fcc = min(fcc, chip->fcc_ua[i]);
+		if (chip->fv_voted[i])
+			fv = min(fv, chip->fv_uv[i]);
+		if (chip->suspend_voted[i])
+			suspend = true;
+	}
+
+	if (icl != INT_MAX) {
+		rc = smb_apply_icl(chip, icl);
+		if (rc < 0)
+			return rc;
+	}
+	if (fcc != INT_MAX) {
+		rc = smb_apply_fcc(chip, fcc);
+		if (rc < 0)
+			return rc;
+	}
+	if (fv != INT_MAX) {
+		rc = smb_apply_fv(chip, fv);
+		if (rc < 0)
+			return rc;
+	}
+
+	rc = smb_update_bits(chip, CHARGING_ENABLE_CMD, CHARGING_ENABLE_CMD_BIT,
+			     smb_charge_allowed(chip) ?
+			     CHARGING_ENABLE_CMD_BIT : 0);
+	if (rc < 0)
+		return rc;
+
+	return smb_update_bits(chip, USBIN_CMD_IL, USBIN_SUSPEND_BIT,
+			       suspend ? USBIN_SUSPEND_BIT : 0);
+}
+
+static int smb_vote_icl(struct smb_chip *chip, unsigned int voter,
+			bool enabled, int ua)
+{
+	guard(mutex)(&chip->vote_lock);
+	chip->icl_voted[voter] = enabled;
+	if (enabled)
+		chip->icl_ua[voter] = ua;
+	return smb_apply_votes(chip);
+}
+
+static int smb_vote_chg_disable(struct smb_chip *chip, unsigned int voter,
+				bool disable)
+{
+	guard(mutex)(&chip->vote_lock);
+	chip->chg_disable_voted[voter] = disable;
+	return smb_apply_votes(chip);
+}
+
+static int smb_vote_suspend(struct smb_chip *chip, unsigned int voter,
+			    bool suspend)
+{
+	guard(mutex)(&chip->vote_lock);
+	chip->suspend_voted[voter] = suspend;
+	return smb_apply_votes(chip);
+}
+
+/* JEITA owns FCC/FV as paired votes */
+static int smb_vote_jeita(struct smb_chip *chip, bool enabled, int fcc_ua,
+			  int fv_uv)
+{
+	guard(mutex)(&chip->vote_lock);
+	chip->fcc_voted[SMBX_VOTER_JEITA] = enabled;
+	chip->fv_voted[SMBX_VOTER_JEITA] = enabled;
+	if (enabled) {
+		chip->fcc_ua[SMBX_VOTER_JEITA] = fcc_ua;
+		chip->fv_uv[SMBX_VOTER_JEITA] = fv_uv;
+	}
+	return smb_apply_votes(chip);
+}
+
+/* ---- property reads ---- */
+
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
 {
 	unsigned int stat;
 	int rc;
 
-	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &stat);
+	rc = smb_read(chip, POWER_PATH_STATUS, &stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Couldn't read power path status: %d\n", rc);
 		return rc;
@@ -446,7 +754,7 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
-	rc = regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd_stat);
+	rc = smb_read(chip, APSD_STATUS, &apsd_stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Failed to read apsd status, rc = %d", rc);
 		return rc;
@@ -456,7 +764,7 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 		return -EAGAIN;
 	}
 
-	rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &stat);
+	rc = smb_read(chip, APSD_RESULT_STATUS, &stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Failed to read apsd result, rc = %d", rc);
 		return rc;
@@ -523,29 +831,16 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 }
 
 static inline int smb_get_current_limit(struct smb_chip *chip,
-					 unsigned int *val)
+					unsigned int *val)
 {
-	int rc = regmap_read(chip->regmap, chip->base + ICL_STATUS, val);
+	int rc = smb_read(chip, ICL_STATUS, val);
 
 	if (rc >= 0)
 		*val *= CURRENT_SCALE_FACTOR;
 	return rc;
 }
 
-static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
-{
-	unsigned char val_raw;
-
-	if (val > 4800000) {
-		dev_err(chip->dev,
-			"Can't set current limit higher than 4800000uA");
-		return -EINVAL;
-	}
-	val_raw = val / CURRENT_SCALE_FACTOR;
-
-	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
-			    val_raw);
-}
+static void smb_status_change_work(struct work_struct *work);
 
 static void smb_status_change_work(struct work_struct *work)
 {
@@ -557,8 +852,13 @@ static void smb_status_change_work(struct work_struct *work)
 	chip = container_of(work, struct smb_chip, status_change_work.work);
 
 	smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online)
+	if (!usb_online) {
+		/* unplug: drop the APSD vote, stop the JEITA monitor */
+		smb_vote_icl(chip, SMBX_VOTER_APSD, false, 0);
+		cancel_delayed_work_sync(&chip->jeita_work);
+		power_supply_changed(chip->chg_psy);
 		return;
+	}
 
 	for (count = 0; count < 3; count++) {
 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
@@ -574,8 +874,7 @@ static void smb_status_change_work(struct work_struct *work)
 	}
 
 	if (rc < 0) {
-		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-					APSD_RERUN_BIT, APSD_RERUN_BIT);
+		smb_update_bits(chip, CMD_APSD, APSD_RERUN_BIT, APSD_RERUN_BIT);
 		schedule_delayed_work(&chip->status_change_work,
 				      msecs_to_jiffies(1000));
 		dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
@@ -587,7 +886,8 @@ static void smb_status_change_work(struct work_struct *work)
 		current_ua = CDP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_DCP:
-		current_ua = DCP_CURRENT_UA;
+		/* Full-wall DCP: honour the battery design current. */
+		current_ua = chip->is_pm660 ? 2000000 : DCP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_SDP:
 	default:
@@ -595,12 +895,14 @@ static void smb_status_change_work(struct work_struct *work)
 		break;
 	}
 
-	smb_set_current_limit(chip, current_ua);
+	smb_vote_icl(chip, SMBX_VOTER_APSD, true, current_ua);
+	/* JEITA monitor runs while a charger stays attached. */
+	schedule_delayed_work(&chip->jeita_work, 0);
 	power_supply_changed(chip->chg_psy);
 }
 
 static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
-			     int *val)
+			    int *val)
 {
 	int rc;
 	union power_supply_propval status;
@@ -625,38 +927,38 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 	int rc;
 	unsigned int stat;
 
-	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
-			 &stat);
+	rc = smb_read(chip, BATTERY_CHARGER_STATUS_2, &stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Couldn't read charger status rc=%d\n", rc);
 		return rc;
 	}
 
-	switch (stat) {
-	case CHARGER_ERROR_STATUS_BAT_OV_BIT:
+	/* Bitwise priority: concurrent flags must not fall through to GOOD. */
+	if (stat & CHARGER_ERROR_STATUS_BAT_OV_BIT)
 		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
-		return 0;
-	case BAT_TEMP_STATUS_TOO_COLD_BIT:
-		*val = POWER_SUPPLY_HEALTH_COLD;
-		return 0;
-	case BAT_TEMP_STATUS_TOO_HOT_BIT:
+	else if (stat & BAT_TEMP_STATUS_TOO_HOT_BIT)
 		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
-		return 0;
-	case BAT_TEMP_STATUS_COLD_SOFT_LIMIT_BIT:
-		*val = POWER_SUPPLY_HEALTH_COOL;
-		return 0;
-	case BAT_TEMP_STATUS_HOT_SOFT_LIMIT_BIT:
+	else if (stat & BAT_TEMP_STATUS_TOO_COLD_BIT)
+		*val = POWER_SUPPLY_HEALTH_COLD;
+	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_LIMIT_BIT)
 		*val = POWER_SUPPLY_HEALTH_WARM;
-		return 0;
-	default:
+	else if (stat & BAT_TEMP_STATUS_COLD_SOFT_LIMIT_BIT)
+		*val = POWER_SUPPLY_HEALTH_COOL;
+	else if (chip->shortc_fault)
+		*val = POWER_SUPPLY_HEALTH_DEAD;
+	else if (chip->jeita_zone == 7)
+		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (chip->jeita_zone == 1)
+		*val = POWER_SUPPLY_HEALTH_COLD;
+	else
 		*val = POWER_SUPPLY_HEALTH_GOOD;
-		return 0;
-	}
+
+	return 0;
 }
 
 static int smb_get_property(struct power_supply *psy,
-			     enum power_supply_property psp,
-			     union power_supply_propval *val)
+			    enum power_supply_property psp,
+			    union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
@@ -671,10 +973,10 @@ static int smb_get_property(struct power_supply *psy,
 		return smb_get_current_limit(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return smb_get_iio_chan(chip, chip->usb_in_i_chan,
-					 &val->intval);
+					&val->intval);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return smb_get_iio_chan(chip, chip->usb_in_v_chan,
-					 &val->intval);
+					&val->intval);
 	case POWER_SUPPLY_PROP_ONLINE:
 		return smb_get_prop_usb_online(chip, &val->intval);
 	case POWER_SUPPLY_PROP_STATUS:
@@ -690,17 +992,19 @@ static int smb_get_property(struct power_supply *psy,
 }
 
 static int smb_set_property(struct power_supply *psy,
-			     enum power_supply_property psp,
-			     const union power_supply_propval *val)
+			    enum power_supply_property psp,
+			    const union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
-					  USBIN_SUSPEND_BIT, !val->intval);
+		/* charging requested, anything else suspends the input */
+		return smb_vote_suspend(chip, SMBX_VOTER_USER,
+					val->intval != POWER_SUPPLY_STATUS_CHARGING);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		return smb_set_current_limit(chip, val->intval);
+		return smb_vote_icl(chip, SMBX_VOTER_APSD, val->intval > 0,
+				    val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -708,7 +1012,7 @@ static int smb_set_property(struct power_supply *psy,
 }
 
 static int smb_property_is_writable(struct power_supply *psy,
-				     enum power_supply_property psp)
+				    enum power_supply_property psp)
 {
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -724,14 +1028,45 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 	struct smb_chip *chip = data;
 	unsigned int status;
 
-	regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
-		    &status);
+	smb_read(chip, BATTERY_CHARGER_STATUS_2, &status);
 
 	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
 		/* The hardware stops charging automatically */
 		dev_err(chip->dev, "battery overvoltage detected\n");
 		power_supply_changed(chip->chg_psy);
 	}
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb_handle_usbin_overvoltage(int irq, void *data)
+{
+	struct smb_chip *chip = data;
+	unsigned int status;
+
+	smb_read(chip, INT_RT_STS, &status);
+
+	if (status & USBIN_OV_RT_STS_BIT) {
+		/* The PMIC suspends USBIN on its own; surface the event. */
+		dev_err(chip->dev, "usbin overvoltage detected\n");
+		power_supply_changed(chip->chg_psy);
+	}
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb_handle_otg_overcurrent(int irq, void *data)
+{
+	struct smb_chip *chip = data;
+
+	dev_err(chip->dev, "OTG overcurrent, disabling boost\n");
+
+	guard(mutex)(&chip->otg_lock);
+	if (chip->otg_enabled) {
+		smb_write(chip, OTG_CMD, 0);
+		chip->otg_enabled = false;
+	}
+	power_supply_changed(chip->chg_psy);
 
 	return IRQ_HANDLED;
 }
@@ -764,8 +1099,7 @@ static irqreturn_t smb_handle_wdog_bark(int irq, void *data)
 
 	power_supply_changed(chip->chg_psy);
 
-	rc = regmap_write(chip->regmap, BARK_BITE_WDOG_PET,
-			  BARK_BITE_WDOG_PET_BIT);
+	rc = smb_write(chip, BARK_BITE_WDOG_PET, BARK_BITE_WDOG_PET_BIT);
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't pet the dog rc=%d\n", rc);
 
@@ -789,14 +1123,6 @@ static const struct power_supply_desc smb_psy_desc = {
 /* Init sequence derived from vendor downstream driver */
 static const struct smb_init_register smb_init_seq[] = {
 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
-	/*
-	 * By default configure us as an upstream facing port
-	 * FIXME: This will be handled by the type-c driver
-	 */
-	{ .addr = TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
-	  .mask = TYPEC_POWER_ROLE_CMD_MASK | VCONN_EN_SRC_BIT |
-		  VCONN_EN_VALUE_BIT,
-	  .val = VCONN_EN_SRC_BIT },
 	/*
 	 * Disable Type-C factory mode and stay in Attached.SRC state when VCONN
 	 * over-current happens
@@ -889,6 +1215,37 @@ static const struct smb_init_register smb_init_seq[] = {
 	  .val = 1000000 / CURRENT_SCALE_FACTOR },
 };
 
+/*
+ * PM660 external-gauge board cluster: move termination and recharge fully to
+ * software and apply the remaining vendor tweaks, mirroring the vendor
+ * post-init sequence.
+ */
+static const struct smb_init_register smb_pm660_ext_seq[] = {
+	/* VBUS adapter allowance: 5V only */
+	{ .addr = USBIN_ADAPTER_ALLOW_CFG,
+	  .mask = USBIN_ADAPTER_ALLOW_MASK, .val = 0x0 },
+	/* charge termination moved to software (external gauge decides) */
+	{ .addr = FG_UPDATE_CFG_2_SEL,
+	  .mask = IBT_LT_CHG_TERM_THRESH_SEL_BIT, .val = 1 },
+	{ .addr = CHGR_CFG2, .mask = I_TERM_BIT, .val = 1 },
+	/* simulated termination fallback 150..180mA */
+	{ .addr = TCCC_CHARGE_CURRENT_TERMINATION_CFG,
+	  .mask = TCCC_CHARGE_CURRENT_TERMINATION_SETTING_MASK, .val = 3 },
+	{ .addr = CHARGER_ENABLE_CFG, .mask = CHG_ENB_TIMEOUT_SETTING_BIT,
+	  .val = 0 },
+	{ .addr = CFG_REG, .mask = CFG_REG_CUSTOM_MASK, .val = 0 },
+	/* battery UVLO threshold to the highest bin */
+	{ .addr = 0x151, .mask = GENMASK(1, 0), .val = 0x3 },
+	/* AICL collapse response on both legs */
+	{ .addr = USBIN_AICL_OPTIONS_CFG, .mask = GENMASK(1, 0),
+	  .val = GENMASK(1, 0) },
+	/* shorter DCD timeout */
+	{ .addr = USBIN_OPTIONS_2_CFG, .mask = DCD_TIMEOUT_SEL_BIT, .val = 0 },
+	/* thermal regulation source: none (the external gauge drives JEITA) */
+	{ .addr = THERMREG_SRC_CFG, .mask = THERMREG_SRC_CFG_MASK, .val = 0 },
+	{ .addr = USBIN_LOAD_CFG, .mask = GENMASK(1, 0), .val = GENMASK(1, 0) },
+};
+
 static int smb_init_hw(struct smb_chip *chip)
 {
 	int rc, i;
@@ -906,11 +1263,39 @@ static int smb_init_hw(struct smb_chip *chip)
 					     __func__, i);
 	}
 
+	/*
+	 * The Type-C power role belongs to the dedicated port driver; only
+	 * keep the upstream UFP default when no port is bound.
+	 */
+	if (!chip->typec_port_linked) {
+		rc = regmap_update_bits(chip->regmap,
+					chip->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
+					TYPEC_POWER_ROLE_CMD_MASK |
+					VCONN_EN_SRC_BIT | VCONN_EN_VALUE_BIT,
+					VCONN_EN_SRC_BIT);
+		if (rc < 0)
+			return rc;
+	}
+
+	if (chip->is_pm660) {
+		for (i = 0; i < ARRAY_SIZE(smb_pm660_ext_seq); i++) {
+			rc = regmap_update_bits(chip->regmap,
+						chip->base + smb_pm660_ext_seq[i].addr,
+						smb_pm660_ext_seq[i].mask,
+						smb_pm660_ext_seq[i].val);
+			if (rc < 0)
+				return dev_err_probe(chip->dev, rc,
+						     "%s: ext init %d failed\n",
+						     __func__, i);
+		}
+	}
+
 	return 0;
 }
 
 static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
-			 irqreturn_t (*handler)(int irq, void *data))
+			irqreturn_t (*handler)(int irq, void *data),
+			unsigned long flags)
 {
 	int irqnum;
 	int rc;
@@ -920,7 +1305,7 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 		return irqnum;
 
 	rc = devm_request_threaded_irq(chip->dev, irqnum, NULL, handler,
-				       IRQF_ONESHOT, name, chip);
+				       flags | IRQF_ONESHOT, name, chip);
 	if (rc < 0)
 		return rc;
 
@@ -930,11 +1315,800 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 	return 0;
 }
 
+/* ---- soft JEITA / soft full worker ---- */
+
+static int smb_batt_read(struct smb_chip *chip, int psp, int *out)
+{
+	union power_supply_propval val = { 0, };
+	int rc;
+
+	if (!chip->batt_psy)
+		return -ENODEV;
+
+	rc = power_supply_get_property(chip->batt_psy, psp, &val);
+	if (rc < 0)
+		return rc;
+
+	*out = val.intval;
+	return 0;
+}
+
+static int smb_jeita_pick_zone(int temp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(smb_jeita_zones); i++) {
+		if (temp >= smb_jeita_zones[i].temp_min &&
+		    temp < smb_jeita_zones[i].temp_max)
+			return i;
+	}
+	return 5;
+}
+
+/* Mirror aggregate state into the gauge STATUS derivation. */
+static void smb_push_status_hint(struct smb_chip *chip)
+{
+	int hint = -1;
+
+	if (!chip->bq_di)
+		return;
+
+	if (chip->sw_full)
+		hint = POWER_SUPPLY_STATUS_FULL;
+	else if (chip->chg_disable_voted[SMBX_VOTER_USER] ||
+		 chip->input_suspend || chip->shortc_fault)
+		hint = POWER_SUPPLY_STATUS_NOT_CHARGING;
+
+	bq27xxx_battery_set_status_hint(chip->bq_di, hint);
+}
+
+static void smb_jeita_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     jeita_work.work);
+	const struct smb_jeita_zone *zone;
+	bool was_full = chip->sw_full;
+	unsigned int status;
+	int online = 0;
+	int vbat_uv = 0, ibat_ua = 0, temp = 0, usbin_uv = 0;
+	int new_zone, fcc_ua, rc;
+
+	rc = smb_get_prop_usb_online(chip, &online);
+	if (rc < 0 || !online)
+		return;	/* unplugged: worker stops until the next plugin */
+
+	/* VBUS overvoltage software guard (5V-only board) */
+	if (!IS_ERR(chip->usb_in_v_chan) &&
+	    iio_read_channel_processed(chip->usb_in_v_chan, &usbin_uv) >= 0 &&
+	    usbin_uv > PM660_HV_THRESHOLD_UV) {
+		dev_crit(chip->dev, "VBUS %duV above the 5V-only hard limit, suspending input\n",
+			 usbin_uv);
+		smb_vote_suspend(chip, SMBX_VOTER_JEITA, true);
+		power_supply_changed(chip->chg_psy);
+		return;
+	}
+	smb_vote_suspend(chip, SMBX_VOTER_JEITA, false);
+
+	if (smb_batt_read(chip, POWER_SUPPLY_PROP_TEMP, &temp) < 0 ||
+	    smb_batt_read(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat_uv) < 0 ||
+	    smb_batt_read(chip, POWER_SUPPLY_PROP_CURRENT_NOW, &ibat_ua) < 0)
+		goto rerun;
+
+	/* hardware PRE_TERM latch self-heal, vendor monitor style */
+	rc = smb_read(chip, BATTERY_CHARGER_STATUS_8, &status);
+	if (rc >= 0 && (status & PRE_TERM_BIT)) {
+		if (++chip->preterm_count >= 3) {
+			chip->preterm_count = 0;
+			dev_err(chip->dev, "PRE_TERM latch, pulsing USBIN suspend\n");
+			smb_update_bits(chip, USBIN_CMD_IL, USBIN_SUSPEND_BIT,
+					USBIN_SUSPEND_BIT);
+			msleep(50);
+			smb_update_bits(chip, USBIN_CMD_IL, USBIN_SUSPEND_BIT, 0);
+			msleep(10);
+			smb_update_bits(chip, CMD_HVDCP_2, RESTART_AICL_BIT,
+					RESTART_AICL_BIT);
+		}
+	} else {
+		chip->preterm_count = 0;
+	}
+
+	new_zone = smb_jeita_pick_zone(temp);
+	if (new_zone != chip->jeita_zone) {
+		dev_info(chip->dev, "JEITA zone %s -> %s (t=%d.%dC)\n",
+			 smb_jeita_zones[chip->jeita_zone].name,
+			 smb_jeita_zones[new_zone].name,
+			 temp / 10, abs(temp % 10));
+		chip->jeita_zone = new_zone;
+		chip->sw_full = false;
+		chip->sw_full_count = 0;
+		chip->recharge_count = 0;
+		chip->bat_ov_count = 0;
+	}
+
+	zone = &smb_jeita_zones[chip->jeita_zone];
+	if (zone->vsw_mv == 0) {
+		/* forbidden band: no charge, no soft-full bookkeeping */
+		smb_vote_jeita(chip, false, 0, 0);
+		smb_vote_chg_disable(chip, SMBX_VOTER_JEITA, true);
+		goto rerun;
+	}
+
+	fcc_ua = zone->fcc_ua;
+	if (chip->jeita_zone == 3 && vbat_uv < 4180000)
+		fcc_ua = zone->fcc_ua_below_4v18;
+
+	smb_vote_jeita(chip, true, fcc_ua, zone->fv_mv * 1000);
+	if (chip->chg_disable_voted[SMBX_VOTER_JEITA] && !chip->sw_full)
+		smb_vote_chg_disable(chip, SMBX_VOTER_JEITA, false);
+
+	/* soft full: Vbat above Vsw and the tail current inside the window */
+	if (!chip->sw_full) {
+		if (vbat_uv >= zone->vsw_mv * 1000 &&
+		    ibat_ua >= 0 && ibat_ua <= SW_TERM_CURRENT_UA) {
+			if (++chip->sw_full_count >= SW_FULL_SAMPLE_COUNT) {
+				chip->sw_full = true;
+				dev_info(chip->dev,
+					 "soft full at %duV/%duA, stopping charge\n",
+					 vbat_uv, ibat_ua);
+			}
+		} else {
+			chip->sw_full_count = 0;
+		}
+	} else if (vbat_uv < (zone->fv_mv - 100) * 1000) {
+		if (++chip->recharge_count >= SW_RECHARGE_COUNT) {
+			chip->recharge_count = 0;
+			chip->sw_full = false;
+			dev_info(chip->dev, "recharge at %duV\n", vbat_uv);
+		}
+	} else {
+		chip->recharge_count = 0;
+	}
+
+	/* battery overvoltage backstop: Vfloat+10mV for 3 samples */
+	if (vbat_uv > (zone->fv_mv + 10) * 1000) {
+		if (++chip->bat_ov_count >= 3) {
+			chip->bat_ov_count = 0;
+			dev_crit(chip->dev, "battery %duV above float+10mV, forcing charge off\n",
+				 vbat_uv);
+			smb_vote_chg_disable(chip, SMBX_VOTER_JEITA, true);
+		}
+	} else {
+		chip->bat_ov_count = 0;
+	}
+
+	if (chip->sw_full != was_full) {
+		smb_push_status_hint(chip);
+		power_supply_changed(chip->chg_psy);
+	}
+
+rerun:
+	schedule_delayed_work(&chip->jeita_work, msecs_to_jiffies(JEITA_POLL_MS));
+}
+
+/* ---- smb2-vbus (OTG 5V) regulator with soft-start workaround ---- */
+
+static const unsigned int otg_wa_levels_ua[OTG_WA_LEVELS_MAX] = {
+	500000, 750000, 1000000, 1500000
+};
+
+static int smb_vbus_enable(struct regulator_dev *rdev)
+{
+	struct smb_chip *chip = rdev_get_drvdata(rdev);
+	unsigned int stat;
+	int i, retry, delay, rc;
+
+	guard(mutex)(&chip->otg_lock);
+	if (chip->otg_enabled)
+		return 0;
+
+	/* halt 1-in-8 mode: keeps the boost from browning out the input */
+	rc = smb_update_bits(chip, OTG_ENG_OTG_CFG,
+			     ENG_BUCKBOOST_HALT1_8_MODE_BIT,
+			     ENG_BUCKBOOST_HALT1_8_MODE_BIT);
+	if (rc < 0)
+		return rc;
+
+	/*
+	 * Vendor soft-start workaround: ramp the boost through increasing
+	 * current limits and poll for soft-start completion at each rung.
+	 */
+	for (i = 0; i < OTG_WA_LEVELS_MAX; i++) {
+		rc = smb_update_bits(chip, OTG_CURRENT_LIMIT_CFG,
+				     OTG_CURRENT_LIMIT_MASK,
+				     otg_wa_levels_ua[i] / OTG_CURRENT_LIMIT_STEP_UA);
+		if (rc < 0)
+			return rc;
+
+		rc = smb_write(chip, OTG_CMD, OTG_EN_BIT);
+		if (rc < 0)
+			return rc;
+
+		delay = OTG_WA_MIN_DELAY_US;
+		for (retry = 0; retry < OTG_WA_RETRY_MAX; retry++) {
+			usleep_range(delay, delay + 100);
+			rc = smb_read(chip, OTG_STATUS, &stat);
+			if (rc < 0)
+				goto err_disable;
+
+			if ((stat & OTG_STATE_MASK) == OTG_STATE_ENABLED)
+				break;
+			if (retry > 5)
+				delay = OTG_WA_MAX_DELAY_US;
+		}
+
+		if (retry < OTG_WA_RETRY_MAX) {
+			chip->otg_enabled = true;
+			return 0;
+		}
+
+		smb_write(chip, OTG_CMD, 0);
+	}
+
+	return -EINVAL;
+
+err_disable:
+	smb_write(chip, OTG_CMD, 0);
+	return rc;
+}
+
+static int smb_vbus_disable(struct regulator_dev *rdev)
+{
+	struct smb_chip *chip = rdev_get_drvdata(rdev);
+
+	guard(mutex)(&chip->otg_lock);
+	if (!chip->otg_enabled)
+		return 0;
+
+	/* park the current limit at the minimum rung before cutting the cmd */
+	smb_update_bits(chip, OTG_CURRENT_LIMIT_CFG, OTG_CURRENT_LIMIT_MASK,
+			1);
+	smb_write(chip, OTG_CMD, 0);
+	chip->otg_enabled = false;
+
+	return 0;
+}
+
+static int smb_vbus_is_enabled(struct regulator_dev *rdev)
+{
+	struct smb_chip *chip = rdev_get_drvdata(rdev);
+
+	return chip->otg_enabled;
+}
+
+static const struct regulator_ops smb_vbus_ops = {
+	.enable = smb_vbus_enable,
+	.disable = smb_vbus_disable,
+	.is_enabled = smb_vbus_is_enabled,
+};
+
+static int smb_vconn_enable(struct regulator_dev *rdev)
+{
+	struct smb_chip *chip = rdev_get_drvdata(rdev);
+
+	return smb_update_bits(chip, TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
+			       VCONN_EN_SRC_BIT | VCONN_EN_VALUE_BIT,
+			       VCONN_EN_SRC_BIT | VCONN_EN_VALUE_BIT);
+}
+
+static int smb_vconn_disable(struct regulator_dev *rdev)
+{
+	struct smb_chip *chip = rdev_get_drvdata(rdev);
+
+	return smb_update_bits(chip, TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
+			       VCONN_EN_VALUE_BIT, 0);
+}
+
+static const struct regulator_ops smb_vconn_ops = {
+	.enable = smb_vconn_enable,
+	.disable = smb_vconn_disable,
+};
+
+static int smb_register_regulators(struct smb_chip *chip)
+{
+	struct regulator_config config = { };
+	struct regulator_desc desc;
+
+	/* VBUS boost for the host role, consumed by dwc3-qcom and the port */
+	desc = (struct regulator_desc) {
+		.name = "smb2-vbus",
+		.of_match = of_match_ptr("smb2-vbus"),
+		.supply_name = "usb-otg-in",
+		.ops = &smb_vbus_ops,
+		.type = REGULATOR_VOLTAGE,
+		.owner = THIS_MODULE,
+	};
+	config.dev = chip->dev;
+	config.driver_data = chip;
+
+	chip->vbus_rdev = devm_regulator_register(chip->dev, &desc, &config);
+	if (IS_ERR(chip->vbus_rdev))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->vbus_rdev),
+				     "failed to register smb2-vbus\n");
+
+	desc = (struct regulator_desc) {
+		.name = "smb2-vconn",
+		.of_match = of_match_ptr("smb2-vconn"),
+		.ops = &smb_vconn_ops,
+		.type = REGULATOR_VOLTAGE,
+		.owner = THIS_MODULE,
+	};
+
+	chip->vconn_rdev = devm_regulator_register(chip->dev, &desc, &config);
+	if (IS_ERR(chip->vconn_rdev))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->vconn_rdev),
+				     "failed to register smb2-vconn\n");
+
+	return 0;
+}
+
+/* ---- battery-side userspace contract ---- */
+
+static int smb_batt_ext_get_property(struct power_supply *psy,
+				     const struct power_supply_ext *ext,
+				     void *data,
+				     enum power_supply_property psp,
+				     union power_supply_propval *val)
+{
+	struct smb_chip *chip = data;
+	const struct smb_jeita_zone *zone;
+	int online;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+		if (chip->chg_disable_voted[SMBX_VOTER_VOOC])
+			val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
+		else if (chip->icl_voted[SMBX_VOTER_TCPM] &&
+			 chip->icl_ua[SMBX_VOTER_TCPM] >= 3000000)
+			val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
+		else if (smb_get_prop_usb_online(chip, &online) >= 0 && online)
+			val->intval = POWER_SUPPLY_CHARGE_TYPE_STANDARD;
+		else
+			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		if (chip->suspend_voted[SMBX_VOTER_USER])
+			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
+		else if (chip->chg_disable_voted[SMBX_VOTER_USER])
+			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		return 0;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+		zone = &smb_jeita_zones[chip->jeita_zone];
+		if (zone->fv_mv == 0)
+			return -ENODATA;
+		val->intval = zone->fv_mv * 1000;
+		return 0;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		zone = &smb_jeita_zones[chip->jeita_zone];
+		if (zone->fcc_ua == 0)
+			return -ENODATA;
+		val->intval = zone->fcc_ua;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int smb_batt_ext_set_property(struct power_supply *psy,
+				     const struct power_supply_ext *ext,
+				     void *data,
+				     enum power_supply_property psp,
+				     const union power_supply_propval *val)
+{
+	struct smb_chip *chip = data;
+	int rc;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		switch (val->intval) {
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+			chip->charging_enabled = true;
+			chip->input_suspend = false;
+			rc = smb_vote_suspend(chip, SMBX_VOTER_USER, false);
+			if (rc < 0)
+				return rc;
+			rc = smb_vote_chg_disable(chip, SMBX_VOTER_USER, false);
+			smb_push_status_hint(chip);
+			return rc;
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+			chip->charging_enabled = false;
+			rc = smb_vote_chg_disable(chip, SMBX_VOTER_USER, true);
+			if (rc < 0)
+				return rc;
+			smb_push_status_hint(chip);
+			power_supply_changed(psy);
+			return 0;
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
+			chip->input_suspend = true;
+			rc = smb_vote_suspend(chip, SMBX_VOTER_USER, true);
+			if (rc < 0)
+				return rc;
+			smb_push_status_hint(chip);
+			power_supply_changed(psy);
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	default:
+		return -EINVAL;
+	}
+}
+
+static int smb_batt_ext_property_is_writeable(struct power_supply *psy,
+					      const struct power_supply_ext *ext,
+					      void *data,
+					      enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static const enum power_supply_property smb_batt_ext_props[] = {
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+};
+
+static const struct power_supply_ext smb_batt_ext = {
+	.name = "smbx-ext",
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+	.charge_types = BIT(POWER_SUPPLY_CHARGE_TYPE_STANDARD) |
+			BIT(POWER_SUPPLY_CHARGE_TYPE_FAST),
+	.properties = smb_batt_ext_props,
+	.num_properties = ARRAY_SIZE(smb_batt_ext_props),
+	.get_property = smb_batt_ext_get_property,
+	.set_property = smb_batt_ext_set_property,
+	.property_is_writeable = smb_batt_ext_property_is_writeable,
+};
+
+/* ---- battery sysfs control knobs ---- */
+
+static ssize_t charging_enabled_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_to_psy(dev);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n",
+			  !chip->chg_disable_voted[SMBX_VOTER_USER] &&
+			  !chip->input_suspend);
+}
+
+static ssize_t charging_enabled_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_to_psy(dev);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+	bool enable;
+	int rc;
+
+	rc = kstrtobool(buf, &enable);
+	if (rc < 0)
+		return rc;
+
+	if (enable) {
+		rc = smb_vote_suspend(chip, SMBX_VOTER_USER, false);
+		if (rc < 0)
+			return rc;
+		rc = smb_vote_chg_disable(chip, SMBX_VOTER_USER, false);
+	} else {
+		rc = smb_vote_chg_disable(chip, SMBX_VOTER_USER, true);
+	}
+	if (rc < 0)
+		return rc;
+	smb_push_status_hint(chip);
+	power_supply_changed(psy);
+
+	return count;
+}
+
+static ssize_t input_suspend_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_to_psy(dev);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", chip->input_suspend);
+}
+
+static ssize_t input_suspend_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_to_psy(dev);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+	bool suspend;
+	int rc;
+
+	rc = kstrtobool(buf, &suspend);
+	if (rc < 0)
+		return rc;
+
+	chip->input_suspend = suspend;
+	rc = smb_vote_suspend(chip, SMBX_VOTER_USER, suspend);
+	if (rc < 0)
+		return rc;
+	smb_push_status_hint(chip);
+	power_supply_changed(psy);
+
+	return count;
+}
+
+static ssize_t ship_mode_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_to_psy(dev);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", chip->ship_mode_requested);
+}
+
+static ssize_t ship_mode_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_to_psy(dev);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+	unsigned int val;
+	int i, rc;
+
+	rc = kstrtouint(buf, 0, &val);
+	if (rc < 0)
+		return rc;
+	if (val != 1)
+		return -EINVAL;
+	if (!chip->ship_gpio)
+		return -ENODEV;
+
+	chip->ship_mode_requested = true;
+	for (i = 0; i < SHIP_MODE_PULSE_COUNT; i++) {
+		gpiod_set_value_cansleep(chip->ship_gpio, 1);
+		msleep(SHIP_MODE_PULSE_MS);
+		gpiod_set_value_cansleep(chip->ship_gpio, 0);
+		msleep(SHIP_MODE_PULSE_MS);
+	}
+
+	return count;
+}
+
+static ssize_t shortc_status_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_to_psy(dev);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", chip->shortc_fault);
+}
+
+static struct device_attribute smb_batt_attrs[] = {
+	__ATTR(charging_enabled, 0644, charging_enabled_show, charging_enabled_store),
+	__ATTR(input_suspend, 0644, input_suspend_show, input_suspend_store),
+	__ATTR(ship_mode, 0644, ship_mode_show, ship_mode_store),
+	__ATTR(shortc_status, 0444, shortc_status_show, NULL),
+};
+
+static int smb_try_register_battery_ext(struct smb_chip *chip)
+{
+	struct power_supply *batt;
+	int rc, i;
+
+	if (chip->ext_registered)
+		return 0;
+
+	batt = power_supply_get_by_name("battery");
+	if (!batt)
+		return -EPROBE_DEFER;
+
+	rc = power_supply_register_extension(batt, &smb_batt_ext,
+					     chip->dev, chip);
+	if (rc == -EEXIST) {
+		/* someone else owns these properties: stay out of the way */
+		return 0;
+	}
+	if (rc < 0)
+		return rc;
+
+	for (i = 0; i < ARRAY_SIZE(smb_batt_attrs); i++) {
+		rc = device_create_file(&batt->dev, &smb_batt_attrs[i]);
+		if (rc)
+			return rc;
+	}
+
+	/* Soft-full and inhibit surface through the gauge status as well. */
+	chip->batt_psy = batt;
+	chip->bq_di = power_supply_get_drvdata(batt);
+	chip->ext_registered = true;
+	smb_push_status_hint(chip);
+	dev_info(chip->dev, "battery extension registered\n");
+	return 0;
+}
+
+static void smb_ext_retry_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     ext_retry_work.work);
+	int rc;
+
+	rc = smb_try_register_battery_ext(chip);
+	if (rc == -EPROBE_DEFER)
+		schedule_delayed_work(&chip->ext_retry_work,
+				      msecs_to_jiffies(500));
+}
+
+/* ---- short circuit protection (GPIO43, active low) ---- */
+
+static void smb_shortc_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     shortc_work.work);
+	int level, i, low = 0;
+
+	for (i = 0; i < 3; i++) {
+		level = gpiod_get_value_cansleep(chip->shortc_gpio);
+		if (level == 0)
+			low++;
+		msleep(10);
+	}
+
+	if (low == 3 && !chip->shortc_fault) {
+		chip->shortc_fault = true;
+		dev_crit(chip->dev, "short circuit asserted on shortc pin\n");
+		guard(mutex)(&chip->vote_lock);
+		smb_apply_votes(chip);
+	} else if (low == 0 && chip->shortc_fault) {
+		chip->shortc_fault = false;
+		dev_info(chip->dev, "short circuit cleared\n");
+		guard(mutex)(&chip->vote_lock);
+		smb_apply_votes(chip);
+	}
+
+	power_supply_changed(chip->chg_psy);
+}
+
+static irqreturn_t smb_shortc_irq(int irq, void *data)
+{
+	struct smb_chip *chip = data;
+
+	schedule_delayed_work(&chip->shortc_work, 0);
+	return IRQ_HANDLED;
+}
+
+/* ---- exported cross-driver interface ---- */
+
+struct smb_chip *qcom_smbx_get_chip(struct device_node *np)
+{
+	struct platform_device *pdev;
+	struct device_node *dev_np;
+
+	if (!np)
+		return NULL;
+
+	dev_np = of_parse_phandle(np, "qcom,charger", 0);
+	if (!dev_np)
+		return NULL;
+
+	pdev = of_find_device_by_node(dev_np);
+	of_node_put(dev_np);
+	if (!pdev)
+		return NULL;
+
+	return platform_get_drvdata(pdev);
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_get_chip);
+
+int qcom_smbx_vote_icl(struct smb_chip *chip, unsigned int voter,
+		       bool enabled, int ua)
+{
+	if (!chip || voter >= SMBX_VOTER_MAX)
+		return -EINVAL;
+
+	return smb_vote_icl(chip, voter, enabled, ua);
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_vote_icl);
+
+int qcom_smbx_vooc_enter(struct smb_chip *chip)
+{
+	if (!chip)
+		return -EINVAL;
+
+	/* FAST_PRESENT: cap the PMIC input for the handshake, the main
+	 * charger keeps running until the MCU takes over the bus. */
+	return smb_vote_icl(chip, SMBX_VOTER_VOOC, true, 1200000);
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_vooc_enter);
+
+int qcom_smbx_vooc_hold(struct smb_chip *chip)
+{
+	if (!chip)
+		return -EINVAL;
+
+	/* ALLOW_READING: the MCU direct-charges the battery now */
+	return smb_vote_chg_disable(chip, SMBX_VOTER_VOOC, true);
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_vooc_hold);
+
+void qcom_smbx_vooc_leave(struct smb_chip *chip)
+{
+	if (!chip)
+		return;
+
+	smb_vote_chg_disable(chip, SMBX_VOTER_VOOC, false);
+	smb_vote_icl(chip, SMBX_VOTER_VOOC, false, 0);
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_vooc_leave);
+
+bool qcom_smbx_input_suspended(struct smb_chip *chip)
+{
+	if (!chip)
+		return false;
+
+	return chip->input_suspend;
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_input_suspended);
+
+#if IS_ENABLED(CONFIG_TYPEC_QCOM_PMIC)
+#else
+/*
+ * Fallback L1: without the Type-C port manager this driver keeps the Type-C
+ * role ownership and exposes a minimal sink/source switch so the VOOC
+ * session can still force sink-only and OTG still works.
+ */
+int qcom_smbx_set_role(struct smb_chip *chip, bool sink_only)
+{
+	unsigned int desired = sink_only ? UFP_EN_CMD_BIT : 0;
+	unsigned int stat;
+	int rc;
+
+	if (!chip || chip->typec_port_linked)
+		return -EINVAL;
+
+	rc = smb_read(chip, TYPE_C_INTRPT_ENB_SOFTWARE_CTRL, &stat);
+	if (rc < 0)
+		return rc;
+	if ((stat & TYPEC_POWER_ROLE_CMD_MASK) == desired)
+		return 0;
+
+	rc = smb_update_bits(chip, TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
+			     TYPEC_POWER_ROLE_CMD_MASK, desired);
+	if (rc < 0)
+		return rc;
+
+	return smb_read(chip, TYPE_C_INTRPT_ENB_SOFTWARE_CTRL, &stat);
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_set_role);
+#endif
+
+/* ---- shutdown ---- */
+
+static void smb_shutdown(struct platform_device *pdev)
+{
+	struct smb_chip *chip = platform_get_drvdata(pdev);
+
+	if (!chip)
+		return;
+
+	/* always leave the OTG boost off at power off */
+	guard(mutex)(&chip->otg_lock);
+	if (chip->otg_enabled) {
+		smb_write(chip, OTG_CMD, 0);
+		chip->otg_enabled = false;
+	}
+}
+
 static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
 	struct power_supply_desc *desc;
 	struct smb_chip *chip;
+	const char *psy_name;
 	int rc, irq;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
@@ -943,6 +2117,13 @@ static int smb_probe(struct platform_device *pdev)
 
 	chip->dev = &pdev->dev;
 	chip->name = pdev->name;
+	chip->jeita_zone = 5;
+	chip->charging_enabled = true;
+	mutex_init(&chip->vote_lock);
+	mutex_init(&chip->otg_lock);
+
+	chip->is_pm660 = of_device_is_compatible(pdev->dev.of_node,
+						 "qcom,pm660-charger");
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
@@ -965,6 +2146,24 @@ static int smb_probe(struct platform_device *pdev)
 				     "Couldn't get usbin_i IIO channel\n");
 	}
 
+	/* charger die temperature is optional (rradc); -ENODEV = absent */
+	chip->chg_temp_chan = devm_iio_channel_get(chip->dev, "chg_temp");
+	if (PTR_ERR(chip->chg_temp_chan) == -ENODEV)
+		chip->chg_temp_chan = NULL;
+
+	chip->typec_port_linked =
+		of_property_present(pdev->dev.of_node, "qcom,typec-port");
+
+	chip->ship_gpio = devm_gpiod_get_optional(chip->dev, "ship", GPIOD_OUT_LOW);
+	if (IS_ERR(chip->ship_gpio))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->ship_gpio),
+				     "Couldn't get ship gpio\n");
+
+	chip->shortc_gpio = devm_gpiod_get_optional(chip->dev, "shortc", GPIOD_IN);
+	if (IS_ERR(chip->shortc_gpio))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->shortc_gpio),
+				     "Couldn't get shortc gpio\n");
+
 	rc = smb_init_hw(chip);
 	if (rc < 0)
 		return rc;
@@ -976,9 +2175,10 @@ static int smb_probe(struct platform_device *pdev)
 	if (!desc)
 		return -ENOMEM;
 	memcpy(desc, &smb_psy_desc, sizeof(smb_psy_desc));
+	psy_name = device_get_match_data(chip->dev);
 	desc->name =
 		devm_kasprintf(chip->dev, GFP_KERNEL, "%s-charger",
-			       (const char *)device_get_match_data(chip->dev));
+			       psy_name ? psy_name : "pmi8998");
 	if (!desc->name)
 		return -ENOMEM;
 
@@ -993,34 +2193,91 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to get battery info\n");
 
+	/*
+	 * Fire-hazard override lifted: the design fast-charge current comes
+	 * from the monitored battery instead of the 1A hardcode.
+	 */
+	if (chip->batt_info->constant_charge_current_max_ua > 0 &&
+	    chip->batt_info->constant_charge_current_max_ua != -EINVAL) {
+		rc = smb_apply_fcc(chip,
+				   chip->batt_info->constant_charge_current_max_ua);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't set fast charge current\n");
+	}
+
+	/* Float voltage: vendor grid, floor rounding, no +1 overshoot. */
+	if (chip->batt_info->voltage_max_design_uv > 0 &&
+	    chip->batt_info->voltage_max_design_uv != -EINVAL)
+		rc = smb_apply_fv(chip, chip->batt_info->voltage_max_design_uv);
+	else
+		rc = smb_apply_fv(chip, 4385000);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+
 	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
 					  smb_status_change_work);
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init status change work\n");
 
-	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
-	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				FLOAT_VOLTAGE_SETTING_MASK, rc);
-	if (rc < 0)
-		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->jeita_work,
+					  smb_jeita_work);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init jeita work\n");
 
-	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->ext_retry_work,
+					  smb_ext_retry_work);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init ext retry work\n");
+
+	INIT_DELAYED_WORK(&chip->shortc_work, smb_shortc_work);
+
+	rc = smb_register_regulators(chip);
 	if (rc < 0)
 		return rc;
 
+	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage, 0);
+	if (rc < 0)
+		return rc;
+
+	/* shared with the Type-C port driver when it is bound to this PMIC */
 	rc = smb_init_irq(chip, &chip->cable_irq, "usb-plugin",
-			   smb_handle_usb_plugin);
+			  smb_handle_usb_plugin,
+			  chip->typec_port_linked ? IRQF_SHARED : 0);
 	if (rc < 0)
 		return rc;
 
 	rc = smb_init_irq(chip, &irq, "usbin-icl-change",
-			   smb_handle_usb_icl_change);
+			  smb_handle_usb_icl_change, 0);
 	if (rc < 0)
 		return rc;
-	rc = smb_init_irq(chip, &irq, "wdog-bark", smb_handle_wdog_bark);
+	rc = smb_init_irq(chip, &irq, "wdog-bark", smb_handle_wdog_bark, 0);
 	if (rc < 0)
 		return rc;
+	rc = smb_init_irq(chip, &irq, "usbin-ov",
+			  smb_handle_usbin_overvoltage, 0);
+	if (rc < 0)
+		return rc;
+	rc = smb_init_irq(chip, &irq, "otg-overcurrent",
+			  smb_handle_otg_overcurrent, 0);
+	if (rc < 0)
+		return rc;
+
+	if (chip->shortc_gpio) {
+		irq = gpiod_to_irq(chip->shortc_gpio);
+		if (irq >= 0) {
+			rc = devm_request_threaded_irq(chip->dev, irq, NULL,
+						       smb_shortc_irq,
+						       IRQF_ONESHOT |
+						       IRQF_TRIGGER_FALLING,
+						       "shortc", chip);
+			if (rc < 0)
+				return rc;
+		}
+	}
 
 	devm_device_init_wakeup(chip->dev);
 
@@ -1032,6 +2289,7 @@ static int smb_probe(struct platform_device *pdev)
 
 	/* Initialise charger state */
 	schedule_delayed_work(&chip->status_change_work, 0);
+	schedule_delayed_work(&chip->ext_retry_work, 0);
 
 	return 0;
 }
@@ -1045,6 +2303,7 @@ MODULE_DEVICE_TABLE(of, smb_match_id_table);
 
 static struct platform_driver qcom_spmi_smb = {
 	.probe = smb_probe,
+	.shutdown = smb_shutdown,
 	.driver = {
 		.name = "qcom-smbx-charger",
 		.of_match_table = smb_match_id_table,
