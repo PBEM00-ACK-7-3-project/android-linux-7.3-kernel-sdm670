@@ -1,0 +1,262 @@
+/* PBEM00 charging chain, mainline form. Included LAST in both build legs
+ * (after the touch dtsi, before the overlay's USB fragment) so the clock
+ * index restore block cannot leak into any other node — same discipline as
+ * the display/touch dtsi.
+ *
+ * The CLO shadow qcom,gcc-sdm845.h puts the QUPv3 WRAP1 S2 clock at +8:
+ * GCC_QUPV3_WRAP1_S2_CLK = 96, while the 7.3 gcc-sdm670 driver registers
+ * it at the mainline 88. The restore block pins that index back for this
+ * file only; the M_AHB/S_AHB pair is restated as a self-check (the touch
+ * dtsi already restored them from 110/111 to 102/103).
+ *
+ * The overlay dtso preprocesses this file standalone, so every label it
+ * references resolves locally or via __fixups__ against the soc.dtb
+ * symbols, exactly like the touch dtsi.
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/iio/qcom,spmi-vadc.h>
+#include <dt-bindings/interconnect/qcom,sdm670-rpmh.h>
+#include <dt-bindings/usb/pd.h>
+
+#undef GCC_QUPV3_WRAP1_S2_CLK
+#define GCC_QUPV3_WRAP1_S2_CLK		88	/* CLO: 96 */
+#undef GCC_QUPV3_WRAP_1_M_AHB_CLK
+#define GCC_QUPV3_WRAP_1_M_AHB_CLK	102	/* CLO: 110 */
+#undef GCC_QUPV3_WRAP_1_S_AHB_CLK
+#define GCC_QUPV3_WRAP_1_S_AHB_CLK	103	/* CLO: 111 */
+
+/ {
+	battery_cell: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <3415000>;
+		voltage-min-design-microvolt = <3300000>;
+		voltage-max-design-microvolt = <4385000>;
+		constant-charge-current-max-microamp = <2200000>;
+		charge-term-current-microamp = <180000>;
+		re-charge-voltage-microvolt = <4285000>;
+	};
+};
+
+&pm660_0 {
+	pm660_rradc_ml: adc@4500 {
+		compatible = "qcom,pm660-rradc";
+		reg = <0x4500 0x100>;
+		#io-channel-cells = <1>;
+		status = "okay";
+	};
+
+	pm660_adc_ml: adc@3100 {
+		compatible = "qcom,spmi-adc-rev2";
+		reg = <0x3100 0x100>;
+		interrupts = <0x0 0x31 0x0 IRQ_TYPE_EDGE_RISING>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#io-channel-cells = <1>;
+
+		channel@0 {
+			reg = <ADC5_REF_GND>;
+			qcom,decimation = <1024>;
+			qcom,pre-scaling = <1 1>;
+			label = "ref_gnd";
+		};
+
+		channel@85 {
+			reg = <ADC5_VCOIN>;
+			qcom,decimation = <1024>;
+			qcom,pre-scaling = <1 3>;
+			label = "vcoin";
+		};
+
+		/* GPIO2 carries the charger-id divider on this board */
+		channel@13 {
+			reg = <ADC5_GPIO2>;
+			qcom,decimation = <1024>;
+			qcom,pre-scaling = <1 1>;
+			label = "charger_id";
+		};
+	};
+
+	pm660_temp_ml: temp-alarm@2400 {
+		compatible = "qcom,spmi-temp-alarm";
+		reg = <0x2400 0x100>;
+		interrupts = <0x0 0x24 0x0 IRQ_TYPE_EDGE_RISING>;
+		io-channels = <&pm660_adc_ml ADC5_DIE_TEMP>;
+		io-channel-names = "thermal";
+		#thermal-sensor-cells = <0>;
+	};
+
+	pm660_charger_ml: charger@1000 {
+		compatible = "qcom,pm660-charger";
+		reg = <0x1000 0x100>;
+
+		interrupts = <0x0 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+			     <0x0 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
+			     <0x0 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x13 0x3 IRQ_TYPE_EDGE_BOTH>,
+			     <0x0 0x11 0x1 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "usb-plugin",
+				  "bat-ov",
+				  "wdog-bark",
+				  "usbin-icl-change",
+				  "usbin-ov",
+				  "otg-overcurrent";
+
+		io-channels = <&pm660_rradc_ml 3>,
+			      <&pm660_rradc_ml 4>,
+			      <&pm660_rradc_ml 8>;
+		io-channel-names = "usbin_i",
+				   "usbin_v",
+				   "chg_temp";
+
+		monitored-battery = <&battery_cell>;
+
+		ship-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
+		shortc-gpios = <&tlmm 43 GPIO_ACTIVE_HIGH>;
+
+		qcom,typec-port = <&pm660_typec_ml>;
+
+		smb2_vbus: smb2-vbus {
+			regulator-name = "smb2-vbus";
+		};
+
+		smb2_vconn: smb2-vconn {
+			regulator-name = "smb2-vconn";
+		};
+	};
+
+	pm660_typec_ml: typec@1300 {
+		compatible = "qcom,pm660-typec";
+		reg = <0x1300 0x100>,
+		      <0x1700 0x100>;
+
+		interrupts = <0x0 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+			     <0x0 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x17 0x0 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x17 0x1 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x17 0x2 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x17 0x3 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x17 0x4 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x17 0x5 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x17 0x6 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "usbin-plugin",
+				  "type-c-change",
+				  "sig-tx",
+				  "sig-rx",
+				  "msg-tx",
+				  "msg-rx",
+				  "msg-tx-failed",
+				  "msg-tx-discarded",
+				  "msg-rx-discarded";
+
+		vdd-pdphy-supply = <&pm660l_l7>;
+		vdd-vbus-supply = <&smb2_vbus>;
+		qcom,charger = <&pm660_charger_ml>;
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "usb-c";
+			power-role = "dual";
+			data-role = "dual";
+			try-power-role = "sink";
+			/* 5V-only board: never advertise or request 9V */
+			source-pdos = <PDO_FIXED(5000, 1500,
+				       PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_DATA_SWAP |
+				       PDO_FIXED_USB_COMM)>;
+			sink-pdos = <PDO_FIXED(5000, 3000,
+				    PDO_FIXED_DUAL_ROLE |
+				    PDO_FIXED_DATA_SWAP |
+				    PDO_FIXED_USB_COMM)>;
+			op-sink-microwatt = <15000000>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					pm660_typec_mux_in: endpoint {
+						remote-endpoint =
+							<&usb0_role_switch_out>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&qupv3_se10_i2c {
+	compatible = "qcom,geni-i2c";
+	status = "okay";
+	clock-names = "se";
+	clocks = <&clock_gcc GCC_QUPV3_WRAP1_S2_CLK>;
+	interrupts = <GIC_SPI 355 IRQ_TYPE_LEVEL_HIGH>;
+	/* GPI-DMA only: this SE ships with GENI_IF_DISABLE_RO and
+	 * FIFO_IF_DISABLE set. 5-cell CLO form; the 7.3 gpi xlate reads
+	 * the first 3 cells (seid 2, protocol 3 = I2C). */
+	dmas = <&gpi_dma1 0 2 3 64 0>,
+	       <&gpi_dma1 1 2 3 64 0>;
+	dma-names = "tx", "rx";
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&qupv3_se10_i2c_active>;
+	pinctrl-1 = <&qupv3_se10_i2c_sleep>;
+	/* Mainline SE trio (qup-core/qup-config/qup-memory); the memory
+	 * leg votes the ddr path the GPI transfers stream through, the
+	 * core leg holds the BLSP2 island alive. */
+	interconnects = <&aggre2_noc MASTER_BLSP_2 0 &config_noc SLAVE_BLSP_2 0>,
+			<&gladiator_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_BLSP_2 0>,
+			<&aggre2_noc MASTER_BLSP_2 0 &mem_noc SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
+
+	/* The wrapper keeps the SMMU context (transfer buffers map on the
+	 * parent), this SE deliberately carries no iommus entry. */
+
+	bq27411_fg: bq27411@55 {
+		compatible = "ti,bq27411";
+		reg = <0x55>;
+		power-supply-name = "battery";
+		/* factory gauge model stays sealed: no unseal, no DM write */
+		ti,read-only-config;
+		ti,poll-interval-sec = <30>;
+		monitored-battery = <&battery_cell>;
+		power-supplies = <&pm660_charger_ml>;
+	};
+
+	vooc_mcu: vooc-mcu@26 {
+		compatible = "oplus,stm8s-vooc";
+		reg = <0x26>;
+
+		switch1-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+		clock-gpios = <&tlmm 124 GPIO_ACTIVE_HIGH>;
+		data-gpios = <&tlmm 123 GPIO_ACTIVE_HIGH>;
+		mcu-id-gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
+		chargerid-switch-gpios = <&tlmm 44 GPIO_ACTIVE_HIGH>;
+
+		io-channels = <&pm660_adc_ml ADC5_GPIO2>;
+		io-channel-names = "charger_id";
+		qcom,gauge = <&bq27411_fg>;
+		qcom,charger = <&pm660_charger_ml>;
+		/* 0.1degC trigger window, stock 12.0degC lower gate */
+		qcom,vooc-low-temp = <120>;
+		qcom,vooc-high-temp = <450>;
+	};
+};
+
+/* Data-role graph: the USB controller endpoint pairs with the connector
+ * so the TCPM port drives dwc3's role switch both ways. */
+&usb0 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			usb0_role_switch_out: endpoint {
+				remote-endpoint = <&pm660_typec_mux_in>;
+			};
+		};
+	};
+};

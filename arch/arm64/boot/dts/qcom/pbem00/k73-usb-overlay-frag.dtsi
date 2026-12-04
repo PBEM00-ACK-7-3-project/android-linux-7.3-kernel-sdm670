@@ -20,7 +20,7 @@
 			extcon;
 			usb-role-switch;
 			maximum-speed = "high-speed";
-			vbus-supply = <&pm660l_bob>;
+			vbus-supply = <&smb2_vbus>;
 			USB3_GDSC-supply = <0x00>;
 			interrupts = <0x00 0x85 0x04 0x00 0x82 0x04 0x00 0x1e9 0x04 0x00 0x1e6 0x04 0x00 0x1e8 0x04>;
 			interrupt-names = "dwc_usb3", "pwr_event", "dp_hs_phy_irq", "dm_hs_phy_irq", "ss_phy_irq";

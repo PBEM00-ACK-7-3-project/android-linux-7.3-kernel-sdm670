@@ -14,10 +14,6 @@
 #include "sdm670-pmic-overlay.dtsi"
 #include "sdm670-camera-sensor-mtp.dtsi"
 
-&qupv3_se10_i2c {
-#include "smb1355.dtsi"
-};
-
 &ufsphy_mem {
 	compatible = "qcom,ufs-phy-qmp-v3";
 
@@ -99,10 +95,6 @@
     };
 };
 
-&qupv3_se10_i2c {
-	status = "ok";
-};
-
 &qupv3_se6_4uart {
 	status = "ok";
 };
@@ -162,10 +154,6 @@
 	status = "disabled";
 };
 
-&pm660_charger {
-	qcom,battery-data = <&mtp_batterydata>;
-};
-
 &qupv3_se0_i2c {
 	status = "okay";
 	tfa98xx@35 {
@@ -197,36 +185,6 @@
 			bias-pull-up;
 			input-enable;
 		};
-	};
-};
-
-&smb1355_0 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&smb_int_default
-			&smb_shutdown_default>;
-	interrupt-parent = <&tlmm>;
-	interrupts = <54 IRQ_TYPE_LEVEL_LOW>;
-	smb1355_charger_0: qcom,smb1355-charger@1000 {
-		io-channels = <&pm660_rradc 2>,
-				<&pm660_rradc 12>;
-		io-channel-names = "charger_temp",
-				"charger_temp_max";
-		status ="ok";
-	};
-};
-
-&smb1355_1 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&smb_int_default
-			&smb_shutdown_default>;
-	interrupt-parent = <&tlmm>;
-	interrupts = <54 IRQ_TYPE_LEVEL_LOW>;
-	smb1355_charger_1: qcom,smb1355-charger@1000 {
-		io-channels = <&pm660_rradc 2>,
-				<&pm660_rradc 12>;
-		io-channel-names = "charger_temp",
-				"charger_temp_max";
-		status ="ok";
 	};
 };
 
@@ -339,134 +297,6 @@
 &thermal_zones {
 	xo-therm-step {
 		status = "disabled";
-	};
-};
-
-&qupv3_se10_i2c {
-	status = "okay";
-	pinctrl-names = "default", "sleep", "pulldown", "pullup";
-	pinctrl-2 = <&qupv3_se10_i2c_pulldown>;
-	pinctrl-3 = <&qupv3_se10_i2c_pullup>;
-
-	bq27541-battery@55 {
-		status = "okay";
-		compatible = "oplus,bq27541-battery";
-		reg = <0x55>;
-		qcom,modify-soc-smooth;
-	};
-	
-	oplus_short-ic@58 {
-		status = "okay";
-		compatible = "oplus,oplus_short-ic";
-		reg = <0x58>;
-		qcom,modify-soc-smooth;
-	};
-
-	stm8s_fastcg@26{
-		status = "okay";
-		compatible = "oplus,stm8s-fastcg";
-		reg = <0x26>;
-        qcom,vooc-low-temp = <120>;
-		qcom,oplus_batt_4400mv;
-		qcom,vooc-fw-type = <6>;
-		qcom,vooc_fw_update_newmethod;
-
-		pinctrl-names = "switch1_act_switch2_act", "switch1_sleep_switch2_sleep",
-						"switch1_act_switch3_act", "switch1_sleep_switch3_sleep",
-						"switch1_act_switch2_sleep", "switch1_sleep_switch2_act",
-						"clock_active","clock_sleep",
-						"data_active","data_sleep",
-						"reset_active","reset_sleep",
-						"vooc_mcu_id_default";
-		pinctrl-0 = <&charging_switch1_active>;
-		pinctrl-1 = <&charging_switch1_sleep>;
-		pinctrl-2 = <&charging_switch1_active>;
-		pinctrl-3 = <&charging_switch1_sleep>;
-		pinctrl-4 = <&charging_switch1_active>;
-		pinctrl-5 = <&charging_switch1_sleep>;
-		pinctrl-6 = <&charging_clock_active>;
-		pinctrl-7 = <&charging_clock_sleep>;
-		pinctrl-8 = <&charging_data_active>;
-		pinctrl-9 = <&charging_data_sleep>;
-		pinctrl-10 = <&charging_reset_active>;
-		pinctrl-11 = <&charging_reset_sleep>;
-		pinctrl-12 = <&vooc_mcu_id_default>;
-
-		qcom,charging_switch1-gpio = <&tlmm 116 0x00>;
-		qcom,charging_reset-gpio = <&tlmm 91 0x00>;
-		qcom,charging_clock-gpio = <&tlmm 124 0x00>;
-		qcom,charging_data-gpio = <&tlmm 123 0x00>;
-		qcom,vooc_mcu_id-gpio = <&tlmm 42 0x00>;
-	};
-
-	n76e_fastcg@52{
-		status = "okay";
-		compatible = "oplus,n76e-fastcg";
-		reg = <0x52 0>;
-        qcom,vooc-low-temp = <120>;
-		qcom,oplus_batt_4400mv;
-		qcom,vooc-fw-type = <1>;
-		qcom,vooc_fw_update_newmethod;
-
-		pinctrl-names = "switch1_act_switch2_act", "switch1_sleep_switch2_sleep",
-						"switch1_act_switch3_act", "switch1_sleep_switch3_sleep",
-						"switch1_act_switch2_sleep", "switch1_sleep_switch2_act",
-						"clock_active","clock_sleep",
-						"data_active","data_sleep",
-						"reset_active","reset_sleep",
-						"vooc_mcu_id_default";
-		pinctrl-0 = <&charging_switch1_active>;
-		pinctrl-1 = <&charging_switch1_sleep>;
-		pinctrl-2 = <&charging_switch1_active>;
-		pinctrl-3 = <&charging_switch1_sleep>;
-		pinctrl-4 = <&charging_switch1_active>;
-		pinctrl-5 = <&charging_switch1_sleep>;
-		pinctrl-6 = <&charging_clock_active>;
-		pinctrl-7 = <&charging_clock_sleep>;
-		pinctrl-8 = <&charging_data_active>;
-		pinctrl-9 = <&charging_data_sleep>;
-		pinctrl-10 = <&charging_reset_active>;
-		pinctrl-11 = <&charging_reset_sleep>;
-		pinctrl-12 = <&vooc_mcu_id_default>;
-
-		qcom,charging_switch1-gpio = <&tlmm 116 0x00>;
-		qcom,charging_reset-gpio = <&tlmm 91 0x00>;
-		qcom,charging_clock-gpio = <&tlmm 124 0x00>;
-		qcom,charging_data-gpio = <&tlmm 123 0x00>;
-		qcom,vooc_mcu_id-gpio = <&tlmm 42 0x00>;
-	};
-
-	pic16f_fastcg@25{
-		status = "okay";
-		compatible = "oplus,pic16f-fastcg";
-		reg = <0x25>;
-
-		pinctrl-names = "switch1_act_switch2_act", "switch1_sleep_switch2_sleep",
-						"switch1_act_switch3_act", "switch1_sleep_switch3_sleep",
-						"switch1_act_switch2_sleep", "switch1_sleep_switch2_act",
-						"clock_active","clock_sleep",
-						"data_active","data_sleep",
-						"reset_active","reset_sleep",
-						"vooc_mcu_id_default";
-		pinctrl-0 = <&charging_switch1_active>;
-		pinctrl-1 = <&charging_switch1_sleep >;
-		pinctrl-2 = <&charging_switch1_active>;
-		pinctrl-3 = <&charging_switch1_sleep >;
-		pinctrl-4 = <&charging_switch1_active>;
-		pinctrl-5 = <&charging_switch1_sleep>;
-		pinctrl-6 = <&charging_clock_active >;
-		pinctrl-7 = <&charging_clock_sleep >;
-		pinctrl-8 = <&charging_data_active >;
-		pinctrl-9 = <&charging_data_sleep >;
-		pinctrl-10 = <&charging_reset_active >;
-		pinctrl-11 = <&charging_reset_sleep >;
-		pinctrl-12 = <&vooc_mcu_id_default>;
-
-		qcom,charging_switch1-gpio = <&tlmm 116 0x00>;
-		qcom,charging_reset-gpio = <&tlmm 91 0x00>;
-		qcom,charging_clock-gpio = <&tlmm 124 0x00>;
-		qcom,charging_data-gpio = <&tlmm 123 0x00>;
-		qcom,vooc_mcu_id-gpio = <&tlmm 42 0x00>;
 	};
 };
 
