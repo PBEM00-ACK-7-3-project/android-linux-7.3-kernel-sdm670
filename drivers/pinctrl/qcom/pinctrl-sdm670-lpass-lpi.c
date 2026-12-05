@@ -141,7 +141,8 @@ static const struct lpi_pinctrl_variant_data sdm670_lpi_pinctrl_data = {
 	.ngroups = ARRAY_SIZE(sdm670_lpi_pinctrl_groups),
 	.functions = sdm670_lpi_pinctrl_functions,
 	.nfunctions = ARRAY_SIZE(sdm670_lpi_pinctrl_functions),
-	.flags = LPI_FLAG_SLEW_RATE_SAME_REG,
+	.flags = LPI_FLAG_SLEW_RATE_SAME_REG |
+		 LPI_FLAG_BOOT_GATED_ISLAND,
 };
 
 static const struct of_device_id sdm670_lpi_pinctrl_of_match[] = {

@@ -555,6 +555,15 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 	pctrl->chip = lpi_gpio_template;
 	pctrl->chip.parent = dev;
 	pctrl->chip.base = -1;
+	if (data->flags & LPI_FLAG_BOOT_GATED_ISLAND) {
+		/* The firmware hands the LPASS island over gated and no
+		 * clocks are listed, so gpiolib's registration-time
+		 * get_direction() sweep would issue the first bus access
+		 * to the island and hang the interconnect. Keep the
+		 * register block untouched until the audio stack powers
+		 * the island; line directions default to input. */
+		pctrl->chip.get_direction = NULL;
+	}
 	pctrl->chip.ngpio = data->npins;
 	pctrl->chip.label = dev_name(dev);
 	pctrl->chip.can_sleep = true;

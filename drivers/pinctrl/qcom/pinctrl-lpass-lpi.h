@@ -98,6 +98,7 @@ struct pinctrl_pin_desc;
  */
 #define LPI_FLAG_SLEW_RATE_SAME_REG			BIT(0)
 #define LPI_FLAG_USE_PREDEFINED_PIN_OFFSET		BIT(1)
+#define LPI_FLAG_BOOT_GATED_ISLAND		BIT(2)
 
 struct lpi_pingroup {
 	unsigned int pin;
