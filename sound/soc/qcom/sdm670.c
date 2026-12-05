@@ -117,7 +117,6 @@ static void sdm670_jack_free(struct snd_jack *jack)
 
 static int sdm670_dai_init(struct snd_soc_pcm_runtime *rtd)
 {
-	struct snd_soc_component *component;
 	struct snd_soc_card *card = rtd->card;
 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
@@ -151,6 +150,8 @@ static int sdm670_dai_init(struct snd_soc_pcm_runtime *rtd)
 		}
 
 		jack = pdata->jack.jack;
+		jack->private_data = codec_dai->component;
+		jack->private_free = sdm670_jack_free;
 
 		snd_jack_set_key(jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
 		snd_jack_set_key(jack, SND_JACK_BTN_1, KEY_VOICECOMMAND);
