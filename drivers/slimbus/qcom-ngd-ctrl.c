@@ -471,7 +471,13 @@ static int qcom_slim_qmi_init(struct qcom_slim_ngd_ctrl *ctrl,
 	}
 
 	/* Instance is 0 based */
+	/*
+	 * Optional DT override: stock slim_qca cell-index=3 maps to QMI
+	 * instance 1 while the ngd window math would give (id>>1) = 0.
+	 */
 	req.instance = (ctrl->ngd->id >> 1);
+	of_property_read_u32(ctrl->ngd->pdev->dev.of_node,
+			     "qcom,ngd-instance", &req.instance);
 	req.mode_valid = 1;
 
 	/* Mode indicates the role of the ADSP */

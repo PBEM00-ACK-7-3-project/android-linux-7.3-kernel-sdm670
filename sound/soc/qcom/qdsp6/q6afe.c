@@ -80,6 +80,9 @@
 /* Port IDs */
 #define AFE_API_VERSION_HDMI_CONFIG	0x1
 #define AFE_PORT_ID_MULTICHAN_HDMI_RX	0x100E
+#define AFE_PORT_ID_INTERNAL_BT_SCO_RX	0x3000
+#define AFE_PORT_ID_INTERNAL_BT_SCO_TX	0x3001
+#define AFE_PORT_ID_INTERNAL_BT_A2DP_RX	0x3002
 #define AFE_PORT_ID_HDMI_OVER_DP_RX	0x6020
 
 /* USB AFE port */
@@ -626,6 +629,7 @@ union afe_port_config {
 	struct afe_param_id_tdm_cfg	tdm_cfg;
 	struct afe_param_id_cdc_dma_cfg	dma_cfg;
 	struct afe_param_id_usb_cfg usb_cfg;
+	struct q6afe_int_bt_fm_cfg int_bt_fm;
 } __packed;
 
 
@@ -738,6 +742,12 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SENARY_MI2S_RX, 1, 1},
 	[SENARY_MI2S_TX] =   { AFE_PORT_ID_SENARY_MI2S_TX,
 				SENARY_MI2S_TX, 0, 1},
+	[INT_BT_SCO_RX] =    { AFE_PORT_ID_INTERNAL_BT_SCO_RX,
+				INT_BT_SCO_RX, 1, 1},
+	[INT_BT_SCO_TX] =    { AFE_PORT_ID_INTERNAL_BT_SCO_TX,
+				INT_BT_SCO_TX, 0, 1},
+	[INT_BT_A2DP_RX] =   { AFE_PORT_ID_INTERNAL_BT_A2DP_RX,
+				INT_BT_A2DP_RX, 1, 1},
 	[PRIMARY_TDM_RX_0] =  { AFE_PORT_ID_PRIMARY_TDM_RX,
 				PRIMARY_TDM_RX_0, 1, 1},
 	[PRIMARY_TDM_TX_0] =  { AFE_PORT_ID_PRIMARY_TDM_TX,
@@ -1700,6 +1710,143 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
 /**
+ * q6afe_bt_port_prepare() - Prepare an internal BT/FM port
+ *
+ * @port: Instance of afe port
+ * @cfg: BT/FM port config (AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG)
+ */
+int q6afe_bt_port_prepare(struct q6afe_port *port,
+			  struct q6afe_int_bt_fm_cfg *cfg)
+{
+	port->port_cfg.int_bt_fm = *cfg;
+	port->cfg_type = AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_bt_port_prepare);
+
+/**
+ * q6afe_bt_send_enc_config() - Configure the AFE port-level encoder.
+ *
+ * Sends the CAF param sequence ENC_FMT_ID -> ENC_CFG_BLK ->
+ * (AAC FRM_SIZE_CONTROL) -> PACKETIZER_ID(COP) -> ENABLE_SCRAMBLING.
+ * Must run before q6afe_port_start(): the port consumes the encoder
+ * setup once at start, later reconfiguration is not possible.
+ *
+ * @port: Instance of afe port
+ * @enc: Encoder configuration (format + codec payload)
+ */
+int q6afe_bt_send_enc_config(struct q6afe_port *port,
+			     struct afe_enc_config *enc)
+{
+	struct {
+		u32 fmt_id;
+	} fmt_id_param;
+	struct {
+		u32 enc_cfg_blk_size;
+		union afe_enc_config_data enc_blk_config;
+	} enc_blk_param;
+	struct {
+		u32 ctl_type;
+		u32 ctl_value;
+	} frame_ctl_param;
+	struct {
+		u32 enc_packetizer_id;
+	} pkt_id_param;
+	struct {
+		u32 enable_scrambler;
+	} scrambler_param;
+	int psize;
+	int ret;
+
+	switch (enc->format) {
+	case AFE_MEDIA_FMT_SBC:
+	case AFE_MEDIA_FMT_AAC_V2:
+		break;
+	default:
+		dev_err(port->afe->dev, "unsupported AFE enc format 0x%x\n",
+			enc->format);
+		return -EINVAL;
+	}
+
+	fmt_id_param.fmt_id = enc->format;
+	ret = q6afe_port_set_param_v2(port, &fmt_id_param,
+				      AFE_ENCODER_PARAM_ID_ENC_FMT_ID,
+				      AFE_MODULE_ID_ENCODER,
+				      sizeof(fmt_id_param));
+	if (ret) {
+		dev_err(port->afe->dev, "AFE ENC_FMT_ID failed %d\n", ret);
+		return ret;
+	}
+
+	memset(&enc_blk_param, 0, sizeof(enc_blk_param));
+	psize = 4;
+	switch (enc->format) {
+	case AFE_MEDIA_FMT_SBC:
+		enc_blk_param.enc_blk_config.sbc_config =
+			enc->data.sbc_config;
+		psize += sizeof(enc_blk_param.enc_blk_config.sbc_config);
+		break;
+	case AFE_MEDIA_FMT_AAC_V2:
+		enc_blk_param.enc_blk_config.aac_config =
+			enc->data.aac_config;
+		psize += sizeof(enc_blk_param.enc_blk_config.aac_config);
+		break;
+	}
+	enc_blk_param.enc_cfg_blk_size =
+			psize - sizeof(enc_blk_param.enc_cfg_blk_size);
+
+	ret = q6afe_port_set_param_v2(port, &enc_blk_param,
+				      AFE_ENCODER_PARAM_ID_ENC_CFG_BLK,
+				      AFE_MODULE_ID_ENCODER, psize);
+	if (ret) {
+		dev_err(port->afe->dev, "AFE ENC_CFG_BLK failed %d\n", ret);
+		return ret;
+	}
+
+	if (enc->format == AFE_MEDIA_FMT_AAC_V2 &&
+	    enc->data.aac_config.frame_ctl.ctl_value > 0) {
+		frame_ctl_param.ctl_type =
+			enc->data.aac_config.frame_ctl.ctl_type;
+		frame_ctl_param.ctl_value =
+			enc->data.aac_config.frame_ctl.ctl_value;
+		ret = q6afe_port_set_param_v2(port, &frame_ctl_param,
+					      AFE_PARAM_ID_AAC_FRM_SIZE_CONTROL,
+					      AFE_MODULE_ID_ENCODER,
+					      sizeof(frame_ctl_param));
+		if (ret) {
+			dev_err(port->afe->dev,
+				"AFE AAC_FRM_SIZE_CONTROL failed %d\n", ret);
+			return ret;
+		}
+	}
+
+	pkt_id_param.enc_packetizer_id = AFE_MODULE_ID_PACKETIZER_COP;
+	ret = q6afe_port_set_param_v2(port, &pkt_id_param,
+				      AFE_ENCODER_PARAM_ID_PACKETIZER_ID,
+				      AFE_MODULE_ID_ENCODER,
+				      sizeof(pkt_id_param));
+	if (ret) {
+		dev_err(port->afe->dev, "AFE PACKETIZER_ID failed %d\n", ret);
+		return ret;
+	}
+
+	scrambler_param.enable_scrambler = enc->scrambler_mode;
+	ret = q6afe_port_set_param_v2(port, &scrambler_param,
+				      AFE_ENCODER_PARAM_ID_ENABLE_SCRAMBLING,
+				      AFE_MODULE_ID_ENCODER,
+				      sizeof(scrambler_param));
+	if (ret) {
+		dev_err(port->afe->dev, "AFE ENABLE_SCRAMBLING failed %d\n",
+			ret);
+		return ret;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_bt_send_enc_config);
+
+/**
  * q6afe_port_start() - Start a afe port
  *
  * @port: Instance of port to start
@@ -1851,6 +1998,11 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		break;
 	case AFE_PORT_ID_USB_RX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
+		break;
+	case AFE_PORT_ID_INTERNAL_BT_SCO_RX:
+	case AFE_PORT_ID_INTERNAL_BT_SCO_TX:
+	case AFE_PORT_ID_INTERNAL_BT_A2DP_RX:
+		cfg_type = AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG;
 		break;
 	default:
 		dev_err(dev, "Invalid port id 0x%x\n", port_id);

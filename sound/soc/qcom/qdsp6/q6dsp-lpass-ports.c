@@ -672,6 +672,45 @@ static struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 	Q6AFE_CDC_DMA_TX_DAI(TX_CODEC_DMA_TX_5),
 	Q6AFE_CDC_DMA_RX_DAI(RX_CODEC_DMA_RX_6),
 	Q6AFE_CDC_DMA_RX_DAI(RX_CODEC_DMA_RX_7),
+	{
+		.name = "INT_BT_SCO_RX",
+		.id = INT_BT_SCO_RX,
+		.playback = {
+			.stream_name = "INT_BT_SCO_RX Playback",
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+			.rate_min = 8000,
+			.rate_max = 16000,
+		},
+	},
+	{
+		.name = "INT_BT_SCO_TX",
+		.id = INT_BT_SCO_TX,
+		.capture = {
+			.stream_name = "INT_BT_SCO_TX Capture",
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+			.rate_min = 8000,
+			.rate_max = 16000,
+		},
+	},
+	{
+		.name = "INT_BT_A2DP_RX",
+		.id = INT_BT_A2DP_RX,
+		.playback = {
+			.stream_name = "INT_BT_A2DP_RX Playback",
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 2,
+			.rate_min = 48000,
+			.rate_max = 48000,
+		},
+	},
 };
 
 int q6dsp_audio_ports_of_xlate_dai_name(struct snd_soc_component *component,
@@ -727,6 +766,11 @@ struct snd_soc_dai_driver *q6dsp_audio_ports_set_config(struct device *dev,
 			break;
 		case USB_RX:
 			q6dsp_audio_fe_dais[i].ops = cfg->q6usb_ops;
+			break;
+		case INT_BT_SCO_RX:
+		case INT_BT_SCO_TX:
+		case INT_BT_A2DP_RX:
+			q6dsp_audio_fe_dais[i].ops = cfg->q6bt_ops;
 			break;
 		default:
 			break;

@@ -472,4 +472,20 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+
+config BTFM_SLIM
+	tristate "Qualcomm WCN3990 slimbus Bluetooth/FM slave driver"
+	depends on SLIMBUS && SND_SOC
+	help
+	  Qualcomm WCN3990 (Cherokee) slimbus slave driver exposing the
+	  Bluetooth SCO/A2DP offload and FM transport DAIs over the
+	  slimbus NGD instance dedicated to the wireless chip.
+
+config BTFM_SLIM_WCN3990
+	tristate "Qualcomm WCN3990 slimbus slave specific support"
+	depends on BTFM_SLIM
+	default y
+	help
+	  WCN3990 specific port registration surface used by the
+	  btfm slimbus slave driver.
 endmenu

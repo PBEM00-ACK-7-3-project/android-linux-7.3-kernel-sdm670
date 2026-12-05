@@ -235,6 +235,14 @@ struct q6afe_usb_cfg {
 	u16	num_channels;
 };
 
+/* BT/FM internal port (AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG 0x10211) */
+struct q6afe_int_bt_fm_cfg {
+	u32 bt_fm_cfg_minor_version;
+	u16 num_channels;
+	u16 bit_width;
+	u32 sample_rate;
+} __packed;
+
 struct q6afe_port_config {
 	struct q6afe_hdmi_cfg hdmi;
 	struct q6afe_slim_cfg slim;
@@ -242,9 +250,71 @@ struct q6afe_port_config {
 	struct q6afe_tdm_cfg tdm;
 	struct q6afe_cdc_dma_cfg dma_cfg;
 	struct q6afe_usb_cfg usb_audio;
+	struct q6afe_int_bt_fm_cfg int_bt_fm;
 };
 
 struct q6afe_port;
+
+#define AFE_API_VERSION_INTERNAL_BT_FM_CONFIG	0x1
+#define AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG	0x00010211
+#define AFE_MODULE_ID_ENCODER			0x00013229
+#define AFE_MODULE_ID_PACKETIZER_COP		0x0001322a
+#define AFE_ENCODER_PARAM_ID_ENC_FMT_ID		0x0001322b
+#define AFE_ENCODER_PARAM_ID_ENC_CFG_BLK	0x0001322c
+#define AFE_ENCODER_PARAM_ID_PACKETIZER_ID	0x0001322e
+#define AFE_ENCODER_PARAM_ID_ENABLE_SCRAMBLING	0x0001323c
+#define AFE_PARAM_ID_AAC_FRM_SIZE_CONTROL	0x000132ea
+
+#define AFE_MEDIA_FMT_SBC			0x00010bf2
+#define AFE_MEDIA_FMT_AAC_V2			0x00010da6
+#define AFE_MEDIA_FMT_APTX			0x000131ff
+#define AFE_MEDIA_FMT_APTX_HD			0x00013200
+#define AFE_MEDIA_FMT_CELT			0x00013221
+
+struct asm_sbc_enc_cfg_t {
+	u32 num_subbands;
+	u32 blk_len;
+	u32 channel_mode;
+	u32 alloc_method;
+	u32 bit_rate;
+	u32 sample_rate;
+} __packed;
+
+struct asm_aac_enc_cfg_v2_t {
+	u32 bit_rate;
+	u32 enc_mode;
+	u16 aac_fmt_flag;
+	u16 channel_cfg;
+	u32 sample_rate;
+} __packed;
+
+struct asm_aac_frame_size_control_t {
+	u32 ctl_type;
+	u32 ctl_value;
+} __packed;
+
+/* OPLUS SDM710 variant: v2 + frame size control tail (DSP requires it) */
+struct asm_aac_enc_cfg_t {
+	struct asm_aac_enc_cfg_v2_t aac_cfg;
+	struct asm_aac_frame_size_control_t frame_ctl;
+} __packed;
+
+union afe_enc_config_data {
+	struct asm_sbc_enc_cfg_t sbc_config;
+	struct asm_aac_enc_cfg_t aac_config;
+};
+
+struct afe_enc_config {
+	u32 format;
+	u32 scrambler_mode;
+	u32 mono_mode;
+	union afe_enc_config_data data;
+};
+
+int q6afe_bt_port_prepare(struct q6afe_port *port,
+			  struct q6afe_int_bt_fm_cfg *cfg);
+int q6afe_bt_send_enc_config(struct q6afe_port *port,
+			     struct afe_enc_config *enc);
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);

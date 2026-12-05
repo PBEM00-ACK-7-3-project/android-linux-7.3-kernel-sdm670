@@ -1204,28 +1204,29 @@
 	};
 
 	slim_qca: slim@62e40000 {
-		cell-index = <3>;
-		compatible = "qcom,slim-ngd";
-		reg = <0x62e40000 0x2c000>,
-			<0x62e04000 0x20000>;
-		reg-names = "slimbus_physical", "slimbus_bam_physical";
-		interrupts = <0 291 0>, <0 292 0>;
-		interrupt-names = "slimbus_irq", "slimbus_bam_irq";
-		status = "ok";
-		qcom,iommu-s1-bypass;
+		compatible = "qcom,slim-ngd-v1.5.0";
+		reg = <0x62e40000 0x2c000>;
+		interrupts = <0 291 4>;
 
-		iommu_slim_qca_ctrl_cb: qcom,iommu_slim_ctrl_cb {
-			compatible = "qcom,iommu-slim-ctrl-cb";
-			iommus = <&apps_smmu 0x1833 0x0>;
-		};
+		dmas = <&slimbam_qca 3>, <&slimbam_qca 4>;
+		dma-names = "rx", "tx";
 
-		/* Slimbus Slave DT for WCN3990 */
-		btfmslim_codec: wcn3990 {
-			compatible = "qcom,btfmslim_slave";
-			elemental-addr = [00 01 20 02 17 02];
-			qcom,btfm-slim-ifd = "btfmslim_slave_ifd";
-			qcom,btfm-slim-ifd-elemental-addr = [00 00 20 02 17 02];
-		};
+		iommus = <&apps_smmu 0x1833 0x0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+	};
+
+	slimbam_qca: dma-controller@62e04000 {
+		compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+		qcom,controlled-remotely;
+		reg = <0x62e04000 0x20000>;
+		num-channels = <23>;
+		interrupts = <0 292 4>;
+		#dma-cells = <1>;
+		qcom,ee = <1>;
+		qcom,num-ees = <4>;
+		iommus = <&apps_smmu 0x1833 0x0>;
 	};
 
 	wdog: qcom,wdt@17980000{

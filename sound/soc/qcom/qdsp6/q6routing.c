@@ -155,6 +155,9 @@
 	SOC_SINGLE_EXT("SLIMBUS_0_TX", SLIMBUS_0_TX,			\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("INT_BT_SCO_TX", INT_BT_SCO_TX,			\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("SLIMBUS_1_TX", SLIMBUS_1_TX,			\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
@@ -551,6 +554,12 @@ static const struct snd_kcontrol_new hdmi_mixer_controls[] = {
 static const struct snd_kcontrol_new display_port_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(DISPLAY_PORT_RX) };
 
+static const struct snd_kcontrol_new int_bt_sco_rx_mixer_controls[] = {
+	Q6ROUTING_RX_MIXERS(INT_BT_SCO_RX) };
+
+static const struct snd_kcontrol_new int_bt_a2dp_rx_mixer_controls[] = {
+	Q6ROUTING_RX_MIXERS(INT_BT_A2DP_RX) };
+
 static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(PRIMARY_MI2S_RX) };
 
@@ -792,6 +801,14 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 			   display_port_mixer_controls,
 			   ARRAY_SIZE(display_port_mixer_controls)),
 
+	SND_SOC_DAPM_MIXER("INT_BT_SCO_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
+			   int_bt_sco_rx_mixer_controls,
+			   ARRAY_SIZE(int_bt_sco_rx_mixer_controls)),
+
+	SND_SOC_DAPM_MIXER("INT_BT_A2DP_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
+			   int_bt_a2dp_rx_mixer_controls,
+			   ARRAY_SIZE(int_bt_a2dp_rx_mixer_controls)),
+
 	SND_SOC_DAPM_MIXER("SLIMBUS_0_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
 			   slimbus_rx_mixer_controls,
 			   ARRAY_SIZE(slimbus_rx_mixer_controls)),
@@ -1027,6 +1044,9 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 
 static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("HDMI Mixer", "HDMI_RX"),
+	Q6ROUTING_RX_DAPM_ROUTE("INT_BT_SCO_RX Audio Mixer", "INT_BT_SCO_RX"),
+	Q6ROUTING_RX_DAPM_ROUTE("INT_BT_A2DP_RX Audio Mixer",
+				"INT_BT_A2DP_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("DISPLAY_PORT_RX Audio Mixer",
 				"DISPLAY_PORT_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_0_RX Audio Mixer", "SLIMBUS_0_RX"),

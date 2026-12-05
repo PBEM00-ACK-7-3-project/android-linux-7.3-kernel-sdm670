@@ -32,6 +32,9 @@ struct q6afe_dai_data {
 	struct q6afe_port_config port_config[AFE_PORT_MAX];
 	bool is_port_started[AFE_PORT_MAX];
 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
+	/* AFE port-level encoder config for INT_BT_* dais */
+	struct afe_enc_config enc_config[AFE_PORT_MAX];
+	bool enc_valid[AFE_PORT_MAX];
 };
 
 static int q6slim_hw_params(struct snd_pcm_substream *substream,
@@ -709,6 +712,173 @@ static int msm_dai_q6_dai_remove(struct snd_soc_dai *dai)
 	return 0;
 }
 
+static int q6bt_hw_params(struct snd_pcm_substream *substream,
+			  struct snd_pcm_hw_params *params,
+			  struct snd_soc_dai *dai)
+{
+	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	struct q6afe_int_bt_fm_cfg *cfg =
+			&dai_data->port_config[dai->id].int_bt_fm;
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->bt_fm_cfg_minor_version = AFE_API_VERSION_INTERNAL_BT_FM_CONFIG;
+	cfg->num_channels = params_channels(params);
+	cfg->bit_width = 16;
+	cfg->sample_rate = params_rate(params);
+
+	return 0;
+}
+
+static int q6bt_dai_prepare(struct snd_pcm_substream *substream,
+			    struct snd_soc_dai *dai)
+{
+	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	struct q6afe_port *port;
+	int rc;
+
+	port = dai_data->port[dai->id];
+	if (!port)
+		return -ENODEV;
+
+	if (dai_data->is_port_started[dai->id]) {
+		/* stop the port and restart with new port config */
+		rc = q6afe_port_stop(port);
+		if (rc < 0) {
+			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
+			return rc;
+		}
+	}
+
+	switch (dai->id) {
+	case INT_BT_SCO_RX ... INT_BT_A2DP_RX:
+		q6afe_bt_port_prepare(port,
+				      &dai_data->port_config[dai->id].int_bt_fm);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* encoder setup is consumed once at port start: it must precede it */
+	if (dai_data->enc_valid[dai->id]) {
+		rc = q6afe_bt_send_enc_config(port,
+					      &dai_data->enc_config[dai->id]);
+		if (rc < 0) {
+			dev_err(dai->dev, "fail to set AFE encoder (%d)\n", rc);
+			return rc;
+		}
+	}
+
+	rc = q6afe_port_start(port);
+	if (rc < 0) {
+		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
+		return rc;
+	}
+	dai_data->is_port_started[dai->id] = true;
+
+	return 0;
+}
+
+static int q6afe_dai_enc_cfg_info(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	uinfo->count = sizeof(struct afe_enc_config);
+
+	return 0;
+}
+
+static int q6afe_dai_enc_cfg_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct q6afe_dai_data *dai_data = dev_get_drvdata(comp->dev);
+	int dai_id = (uintptr_t)kcontrol->private_value;
+	struct afe_enc_config *enc = &dai_data->enc_config[dai_id];
+	u8 *dst = ucontrol->value.bytes.data;
+	int format_size = sizeof(enc->format);
+
+	memcpy(dst, &enc->format, format_size);
+	switch (enc->format) {
+	case AFE_MEDIA_FMT_SBC:
+		memcpy(dst + format_size, &enc->data.sbc_config,
+		       sizeof(enc->data.sbc_config));
+		break;
+	case AFE_MEDIA_FMT_AAC_V2:
+		memcpy(dst + format_size, &enc->data.aac_config,
+		       sizeof(enc->data.aac_config));
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int q6afe_dai_enc_cfg_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct q6afe_dai_data *dai_data = dev_get_drvdata(comp->dev);
+	int dai_id = (uintptr_t)kcontrol->private_value;
+	struct afe_enc_config *enc = &dai_data->enc_config[dai_id];
+	const u8 *src = ucontrol->value.bytes.data;
+	int format_size = sizeof(enc->format);
+
+	memcpy(&enc->format, src, format_size);
+	switch (enc->format) {
+	case AFE_MEDIA_FMT_SBC:
+		memcpy(&enc->data.sbc_config, src + format_size,
+		       sizeof(enc->data.sbc_config));
+		break;
+	case AFE_MEDIA_FMT_AAC_V2:
+		memcpy(&enc->data.aac_config, src + format_size,
+		       sizeof(enc->data.aac_config));
+		break;
+	default:
+		dev_err(comp->dev, "unsupported enc format 0x%x\n",
+			enc->format);
+		return -EINVAL;
+	}
+	dai_data->enc_valid[dai_id] = true;
+
+	return 0;
+}
+
+static const struct snd_kcontrol_new q6bt_enc_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "INT_BT_A2DP_RX Enc Cfg",
+		.info = q6afe_dai_enc_cfg_info,
+		.get = q6afe_dai_enc_cfg_get,
+		.put = q6afe_dai_enc_cfg_put,
+		.private_value = INT_BT_A2DP_RX,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "INT_BT_SCO_RX Enc Cfg",
+		.info = q6afe_dai_enc_cfg_info,
+		.get = q6afe_dai_enc_cfg_get,
+		.put = q6afe_dai_enc_cfg_put,
+		.private_value = INT_BT_SCO_RX,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "INT_BT_SCO_TX Enc Cfg",
+		.info = q6afe_dai_enc_cfg_info,
+		.get = q6afe_dai_enc_cfg_get,
+		.put = q6afe_dai_enc_cfg_put,
+		.private_value = INT_BT_SCO_TX,
+	},
+};
+
+static const struct snd_soc_dai_ops q6bt_ops = {
+	.probe			= msm_dai_q6_dai_probe,
+	.remove			= msm_dai_q6_dai_remove,
+	.prepare		= q6bt_dai_prepare,
+	.hw_params		= q6bt_hw_params,
+	.shutdown		= q6afe_dai_shutdown,
+};
+
 static const struct snd_soc_dai_ops q6afe_usb_ops = {
 	.probe		= msm_dai_q6_dai_probe,
 	.prepare	= q6afe_dai_prepare,
@@ -1066,7 +1236,8 @@ static const struct snd_soc_component_driver q6afe_dai_component = {
 	.dapm_routes = q6afe_dapm_routes,
 	.num_dapm_routes = ARRAY_SIZE(q6afe_dapm_routes),
 	.of_xlate_dai_name = q6dsp_audio_ports_of_xlate_dai_name,
-
+	.controls = q6bt_enc_controls,
+	.num_controls = ARRAY_SIZE(q6bt_enc_controls),
 };
 
 static void of_q6afe_parse_dai_data(struct device *dev,
@@ -1175,6 +1346,7 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
 	cfg.q6tdm_ops = &q6tdm_ops;
 	cfg.q6dma_ops = &q6dma_ops;
 	cfg.q6usb_ops = &q6afe_usb_ops;
+	cfg.q6bt_ops = &q6bt_ops;
 	dais = q6dsp_audio_ports_set_config(dev, &cfg, &num_dais);
 
 	return devm_snd_soc_register_component(dev, &q6afe_dai_component, dais, num_dais);
