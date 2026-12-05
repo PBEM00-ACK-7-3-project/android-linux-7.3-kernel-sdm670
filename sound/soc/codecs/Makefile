@@ -897,3 +897,19 @@ obj-$(CONFIG_SND_SOC_LPASS_TX_MACRO)	+= snd-soc-lpass-tx-macro.o
 
 # Mux
 obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
+
+# PBEM00 M5 audio: AK4376 HP DAC + TFA9894 smart amp (techpack port)
+snd-soc-ak4376-y := ak4376/ak4376.o
+snd-soc-tfa98xx-v6-y := tfa98xx-v6/tfa98xx_v6.o tfa98xx-v6/tfa_container_v6.o \
+	tfa98xx-v6/tfa_dsp_v6.o tfa98xx-v6/tfa_init_v6.o
+
+obj-$(CONFIG_SND_SOC_AK4376)		+= snd-soc-ak4376.o
+obj-$(CONFIG_SND_SOC_TFA98XX_V6)	+= snd-soc-tfa98xx-v6.o
+
+# PBEM00 M5 audio: AK4376 HP DAC + TFA9894 smart amp (techpack port)
+snd-soc-ak4376-y := ak4376/ak4376.o
+snd-soc-tfa98xx-v6-y := tfa98xx-v6/tfa98xx_v6.o tfa98xx-v6/tfa_container_v6.o \
+	tfa98xx-v6/tfa_dsp_v6.o tfa98xx-v6/tfa_init_v6.o
+
+obj-$(CONFIG_SND_SOC_AK4376)		+= snd-soc-ak4376.o
+obj-$(CONFIG_SND_SOC_TFA98XX_V6)	+= snd-soc-tfa98xx-v6.o
