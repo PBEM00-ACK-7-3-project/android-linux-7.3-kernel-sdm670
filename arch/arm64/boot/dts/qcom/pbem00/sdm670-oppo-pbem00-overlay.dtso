@@ -40,6 +40,6 @@
 		       <0x0001001b 0x0202001a 0x0 0x0>;
 	oppo,prjversion = <2 18081 18085>;
 
-#include "k73-usb-overlay-frag.dtsi"
+#include "sdm670-oppo-pbem00-usb.dtsi"
 };
 
