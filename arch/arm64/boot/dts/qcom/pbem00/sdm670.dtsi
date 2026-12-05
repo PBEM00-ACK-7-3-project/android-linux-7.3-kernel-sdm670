@@ -1182,7 +1182,11 @@
 		reg = <0x62dc0000 0x2c000>;
 		interrupts = <0 163 4>;
 
-		dmas = <&slimbam 3>, <&slimbam 4>;
+		/* BAM pipes 12/13: the CLO wrapper's qcom,apps-ch-pipes mask
+		 * 0x780000 enumerates the apps data pipes 12-15 (mask bit
+		 * minus the 7 msgq bits).  Pipes 3/4 sit inside the stock
+		 * LPASS EE default pipe_mask 0xFFFF98, i.e. ADSP-owned. */
+		dmas = <&slimbam 12>, <&slimbam 13>;
 		dma-names = "rx", "tx";
 
 		iommus = <&apps_smmu 0x1826 0x0>;
@@ -1208,7 +1212,10 @@
 		reg = <0x62e40000 0x2c000>;
 		interrupts = <0 291 4>;
 
-		dmas = <&slimbam_qca 3>, <&slimbam_qca 4>;
+		/* BAM pipes 9/10: this instance carried no CLO override, so
+		 * the stock default apps pipe_mask 0x3F000007 applies and its
+		 * data bits (16-22) enumerate pipes 9-15. */
+		dmas = <&slimbam_qca 9>, <&slimbam_qca 10>;
 		dma-names = "rx", "tx";
 
 		iommus = <&apps_smmu 0x1833 0x0>;
@@ -2191,7 +2198,11 @@
 						#address-cells = <1>;
 						#size-cells = <0>;
 						#sound-dai-cells = <1>;
-						iommus = <&apps_smmu 0x1821 0x0>;
+						/* Audio buffer stream: stock maps every q6
+						 * audio buffer (qcom,msm-audio-ion) on 0x1801;
+						 * 0x1821 is the upstream sdm845 asm stream and
+						 * no master presents it on this SoC. */
+						iommus = <&apps_smmu 0x1801 0x0>;
 					};
 				};
 
