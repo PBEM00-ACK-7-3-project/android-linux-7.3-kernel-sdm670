@@ -156,19 +156,21 @@
 
 &qupv3_se0_i2c {
 	status = "okay";
-	tfa98xx@35 {
+	tfa98xx: tfa98xx@35 {
 		compatible = "nxp,tfa98xx";
 		reg = <0x35>;
 		//nxp,rst-ctrl-gpio = <&tlmm 80 0x00>;
 		tfa9890_vdd-supply = <&pm660_l13>;
+		#sound-dai-cells = <0>;
 		status = "okay";
 	};
 
-	ak4376@10 {
+	ak4376: ak4376@10 {
 		compatible = "akm,ak4376";
 		reg = <0x10>;
 		ak4376,reset-gpio = <&tlmm 29 0x00>;
 		//audio-vdd-enable-gpio = <&tlmm 60 0x00>;
+		#sound-dai-cells = <0>;
 		status = "okay";
 	};
 };

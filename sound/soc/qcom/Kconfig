@@ -195,6 +195,15 @@ config SND_SOC_SM8250
 	  SM8250 SoC-based systems.
 	  Say Y if you want to use audio device on this SoCs.
 
+config SND_SOC_SDM670
+	tristate "SoC Machine support for Qualcomm Technologies, Inc. SDM670"
+	depends on QCOM_APR && I2C && COMMON_CLK
+	select SND_SOC_QDSP6
+	select SND_SOC_QCOM_COMMON
+	help
+	  This is the ASoC machine driver for the OPPO PBEM00 (R17, SDM670)
+	  board: ADSP q6 FE/BE links, WCD934x capture, AK4376/TFA9894 MI2S.
+
 config SND_SOC_SC8280XP
 	tristate "SoC Machine driver for SC8280XP boards"
 	depends on QCOM_APR && SOUNDWIRE

@@ -20,6 +20,12 @@
 		reg = <0x17990000 0x1000>;
 	};
 
+	apss_shared: mailbox@17990000 {
+		compatible = "qcom,sdm845-apss-shared";
+		reg = <0x17990000 0x1000>;
+		#mbox-cells = <1>;
+	};
+
 	/* Mainline qcom,smp2p binding. The CLO msm_smp2p form (reg +
 	 * qcom,irq-bitmask) has no 7.3 driver; doorbell bits and GIC lines
 	 * are carried over from the CLO nodes, smem item ids follow the
