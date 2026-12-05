@@ -187,61 +187,67 @@
 	};
 };
 
-&qupv3_se10_i2c {
-	compatible = "qcom,geni-i2c";
-	status = "okay";
-	clock-names = "se";
-	clocks = <&clock_gcc GCC_QUPV3_WRAP1_S2_CLK>;
-	interrupts = <GIC_SPI 355 IRQ_TYPE_LEVEL_HIGH>;
-	/* GPI-DMA only: this SE ships with GENI_IF_DISABLE_RO and
-	 * FIFO_IF_DISABLE set. 5-cell CLO form; the 7.3 gpi xlate reads
-	 * the first 3 cells (seid 2, protocol 3 = I2C). */
-	dmas = <&gpi_dma1 0 2 3 64 0>,
-	       <&gpi_dma1 1 2 3 64 0>;
-	dma-names = "tx", "rx";
-	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&qupv3_se10_i2c_active>;
-	pinctrl-1 = <&qupv3_se10_i2c_sleep>;
-	/* Mainline SE trio (qup-core/qup-config/qup-memory); the memory
-	 * leg votes the ddr path the GPI transfers stream through, the
-	 * core leg holds the BLSP2 island alive. */
-	interconnects = <&aggre2_noc MASTER_BLSP_2 0 &config_noc SLAVE_BLSP_2 0>,
-			<&gladiator_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_BLSP_2 0>,
-			<&aggre2_noc MASTER_BLSP_2 0 &mem_noc SLAVE_EBI_CH0 0>;
-	interconnect-names = "qup-core", "qup-config", "qup-memory";
+/* SE10 lives inside the mainline re-labelled BLSP2 wrapper, same shape
+ * as the touch SE9: the 7.3 i2c driver maps every GPI transfer buffer on
+ * se.dev->parent, which must be the wrapper holding the SMMU domain.
+ * From the flat /soc level the parent would be the domain-less soc
+ * device, and the first transfer would context-fault on the raw PA. */
+&qupv3_1 {
+	i2c_charging: i2c@a88000 {
+		compatible = "qcom,geni-i2c";
+		status = "okay";
+		reg = <0 0xa88000 0 0x4000>;
+		clock-names = "se";
+		clocks = <&clock_gcc GCC_QUPV3_WRAP1_S2_CLK>;
+		interrupts = <GIC_SPI 355 IRQ_TYPE_LEVEL_HIGH>;
+		/* GPI-DMA only: this SE ships with GENI_IF_DISABLE_RO and
+		 * FIFO_IF_DISABLE set. 5-cell CLO form; the 7.3 gpi xlate reads
+		 * the first 3 cells (seid 2, protocol 3 = I2C). */
+		dmas = <&gpi_dma1 0 2 3 64 0>,
+		       <&gpi_dma1 1 2 3 64 0>;
+		dma-names = "tx", "rx";
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&qupv3_se10_i2c_active>;
+		pinctrl-1 = <&qupv3_se10_i2c_sleep>;
+		/* Mainline SE trio (qup-core/qup-config/qup-memory); the memory
+		 * leg votes the ddr path the GPI transfers stream through, the
+		 * core leg holds the BLSP2 island alive.  The SE deliberately
+		 * carries no iommus entry: the wrapper owns the context. */
+		interconnects = <&aggre2_noc MASTER_BLSP_2 0 &config_noc SLAVE_BLSP_2 0>,
+				<&gladiator_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_BLSP_2 0>,
+				<&aggre2_noc MASTER_BLSP_2 0 &mem_noc SLAVE_EBI_CH0 0>;
+		interconnect-names = "qup-core", "qup-config", "qup-memory";
 
-	/* The wrapper keeps the SMMU context (transfer buffers map on the
-	 * parent), this SE deliberately carries no iommus entry. */
+		bq27411_fg: bq27411@55 {
+			compatible = "ti,bq27411";
+			reg = <0x55>;
+			power-supply-name = "battery";
+			/* factory gauge model stays sealed: no unseal, no DM write */
+			ti,read-only-config;
+			ti,poll-interval-sec = <30>;
+			monitored-battery = <&battery_cell>;
+			power-supplies = <&pm660_charger_ml>;
+		};
 
-	bq27411_fg: bq27411@55 {
-		compatible = "ti,bq27411";
-		reg = <0x55>;
-		power-supply-name = "battery";
-		/* factory gauge model stays sealed: no unseal, no DM write */
-		ti,read-only-config;
-		ti,poll-interval-sec = <30>;
-		monitored-battery = <&battery_cell>;
-		power-supplies = <&pm660_charger_ml>;
-	};
+		vooc_mcu: vooc-mcu@26 {
+			compatible = "oplus,stm8s-vooc";
+			reg = <0x26>;
 
-	vooc_mcu: vooc-mcu@26 {
-		compatible = "oplus,stm8s-vooc";
-		reg = <0x26>;
+			switch1-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+			reset-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+			clock-gpios = <&tlmm 124 GPIO_ACTIVE_HIGH>;
+			data-gpios = <&tlmm 123 GPIO_ACTIVE_HIGH>;
+			mcu-id-gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
+			chargerid-switch-gpios = <&tlmm 44 GPIO_ACTIVE_HIGH>;
 
-		switch1-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
-		clock-gpios = <&tlmm 124 GPIO_ACTIVE_HIGH>;
-		data-gpios = <&tlmm 123 GPIO_ACTIVE_HIGH>;
-		mcu-id-gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
-		chargerid-switch-gpios = <&tlmm 44 GPIO_ACTIVE_HIGH>;
-
-		io-channels = <&pm660_adc_ml ADC5_GPIO2>;
-		io-channel-names = "charger_id";
-		qcom,gauge = <&bq27411_fg>;
-		qcom,charger = <&pm660_charger_ml>;
-		/* 0.1degC trigger window, stock 12.0degC lower gate */
-		qcom,vooc-low-temp = <120>;
-		qcom,vooc-high-temp = <450>;
+			io-channels = <&pm660_adc_ml ADC5_GPIO2>;
+			io-channel-names = "charger_id";
+			qcom,gauge = <&bq27411_fg>;
+			qcom,charger = <&pm660_charger_ml>;
+			/* 0.1degC trigger window, stock 12.0degC lower gate */
+			qcom,vooc-low-temp = <120>;
+			qcom,vooc-high-temp = <450>;
+		};
 	};
 };
 
