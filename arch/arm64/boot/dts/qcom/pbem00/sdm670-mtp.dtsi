@@ -11,6 +11,8 @@
  */
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/interconnect/qcom,sdm670-rpmh.h>
 #include "sdm670-pmic-overlay.dtsi"
 #include "sdm670-camera-sensor-mtp.dtsi"
 
@@ -154,24 +156,72 @@
 	status = "disabled";
 };
 
-&qupv3_se0_i2c {
-	status = "okay";
-	tfa98xx: tfa98xx@35 {
-		compatible = "nxp,tfa98xx";
-		reg = <0x35>;
-		//nxp,rst-ctrl-gpio = <&tlmm 80 0x00>;
-		tfa9890_vdd-supply = <&pm660_l13>;
-		#sound-dai-cells = <0>;
-		status = "okay";
-	};
+/*
+ * The overlay dtso preprocesses this file standalone through the CLO
+ * shadow header capsule, which puts the QUPv3 WRAP0 clocks at +8; the
+ * codec bus below uses the mainline WRAP0 clock ids.  Restore them for
+ * this file only (the touch/charging dtsi re-pin the WRAP1 set).
+ */
+#undef GCC_QUPV3_WRAP0_S0_CLK
+#define GCC_QUPV3_WRAP0_S0_CLK		68	/* CLO shadow: 76 */
+#undef GCC_QUPV3_WRAP_0_M_AHB_CLK
+#define GCC_QUPV3_WRAP_0_M_AHB_CLK	100	/* CLO shadow: 108 */
+#undef GCC_QUPV3_WRAP_0_S_AHB_CLK
+#define GCC_QUPV3_WRAP_0_S_AHB_CLK	101	/* CLO shadow: 109 */
 
-	ak4376: ak4376@10 {
-		compatible = "akm,ak4376";
-		reg = <0x10>;
-		ak4376,reset-gpio = <&tlmm 29 0x00>;
-		//audio-vdd-enable-gpio = <&tlmm 60 0x00>;
-		#sound-dai-cells = <0>;
+/*
+ * Mainline wrapper binding over the CLO BLSP1 wrapper, same shape as the
+ * BLSP2 re-label in the touch dtsi.  The 7.3 i2c driver maps every FIFO
+ * transfer buffer on se.dev->parent, so the wrapper must own the SMMU
+ * context (the CLO BLSP1 SE stream cb carries 0x3); from the flat /soc
+ * level SE0 would map buffers on the domain-less soc device.
+ */
+&qupv3_0 {
+	compatible = "qcom,geni-se-qup";
+	clock-names = "m-ahb", "s-ahb";
+	clocks = <&clock_gcc GCC_QUPV3_WRAP_0_M_AHB_CLK>,
+		 <&clock_gcc GCC_QUPV3_WRAP_0_S_AHB_CLK>;
+	iommus = <&apps_smmu 0x003 0x0>;
+	/* The CLO wrapper carried qcom,bus-mas-id MASTER_BLSP_1 with
+	 * SLAVE_EBI_CH0; keep that vote so the QUPV3_0 island stays up. */
+	interconnects = <&aggre1_noc MASTER_BLSP_1 0 &mem_noc SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	ranges;
+
+	i2c_audio: i2c@880000 {
+		compatible = "qcom,geni-i2c";
 		status = "okay";
+		reg = <0 0x880000 0 0x4000>;
+		clock-names = "se";
+		clocks = <&clock_gcc GCC_QUPV3_WRAP0_S0_CLK>;
+		interrupts = <GIC_SPI 601 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&qupv3_se0_i2c_active>;
+		pinctrl-1 = <&qupv3_se0_i2c_sleep>;
+		/* Mainline SE trio (qup-core/qup-config/qup-memory), BLSP1
+		 * form.  SE0 ships with its FIFO enabled, so no dmas here. */
+		interconnects = <&aggre1_noc MASTER_BLSP_1 0 &config_noc SLAVE_BLSP_1 0>,
+				<&gladiator_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_BLSP_1 0>,
+				<&aggre1_noc MASTER_BLSP_1 0 &mem_noc SLAVE_EBI_CH0 0>;
+		interconnect-names = "qup-core", "qup-config", "qup-memory";
+
+		tfa98xx: tfa98xx@35 {
+			compatible = "nxp,tfa98xx";
+			reg = <0x35>;
+			tfa9890_vdd-supply = <&pm660_l13>;
+			#sound-dai-cells = <0>;
+			status = "okay";
+		};
+
+		ak4376: ak4376@10 {
+			compatible = "akm,ak4376";
+			reg = <0x10>;
+			ak4376,reset-gpio = <&tlmm 29 0x00>;
+			#sound-dai-cells = <0>;
+			status = "okay";
+		};
 	};
 };
 
