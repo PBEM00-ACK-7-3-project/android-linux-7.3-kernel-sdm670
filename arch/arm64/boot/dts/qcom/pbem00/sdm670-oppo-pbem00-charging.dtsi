@@ -75,6 +75,14 @@
 			qcom,pre-scaling = <1 1>;
 			label = "charger_id";
 		};
+
+		/* PMIC die temperature, polled by the temp-alarm thermal zone */
+		channel@6 {
+			reg = <ADC5_DIE_TEMP>;
+			qcom,decimation = <1024>;
+			qcom,pre-scaling = <1 1>;
+			label = "die_temp";
+		};
 	};
 
 	pm660_temp_ml: temp-alarm@2400 {

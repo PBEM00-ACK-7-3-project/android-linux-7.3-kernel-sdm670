@@ -642,6 +642,10 @@ static int vooc_stm8s_probe(struct i2c_client *client)
 
 	v->dev = &client->dev;
 	v->client = client;
+	/* power-on state: the MCU is idle and D+/D- stays on the charger, so
+	 * the zeroed mode would otherwise match VOOC_MODE and run the exit
+	 * path (wake disable, sink unlock) on the first NORMAL transition. */
+	v->dpdm_mode = NORMAL_CHARGER_MODE;
 	mutex_init(&v->session_lock);
 
 	v->sw1_gpio = devm_gpiod_get(v->dev, "switch1", GPIOD_OUT_LOW);
@@ -680,11 +684,13 @@ static int vooc_stm8s_probe(struct i2c_client *client)
 		return dev_err_probe(v->dev, PTR_ERR(v->charger_id_chan),
 				     "Couldn't get charger_id channel\n");
 
-	/* STM8S idles the mcu-id line high; a low level is the N76E */
-	if (v->mcu_id_gpio && gpiod_get_value(v->mcu_id_gpio) == 0) {
-		dev_err(v->dev, "mcu-id low, not an STM8S\n");
-		return -ENODEV;
-	}
+	/* Stock binds an identification pull state to this line only on some
+	 * projects and defaults to the STM8S when it is absent; on this
+	 * board the pin is un-driven and idles low, so the level is
+	 * informative only and the I2C protocol decides the real identity. */
+	if (v->mcu_id_gpio && gpiod_get_value(v->mcu_id_gpio) == 0)
+		dev_info(v->dev,
+			 "mcu-id low: un-driven line, assuming STM8S\n");
 
 	v->smb = qcom_smbx_get_chip(v->dev->of_node);
 	if (!v->smb)

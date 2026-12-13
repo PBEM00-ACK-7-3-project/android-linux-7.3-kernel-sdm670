@@ -1603,37 +1603,38 @@ static const struct regulator_ops smb_vconn_ops = {
 	.disable = smb_vconn_disable,
 };
 
+/* The core keeps the descriptor pointer, so these must outlive probe.
+ * VBUS boost for the host role is controlled by TCPM. */
+static const struct regulator_desc smb_vbus_desc = {
+	.name = "smb2-vbus",
+	.of_match = of_match_ptr("smb2-vbus"),
+	.supply_name = "usb-otg-in",
+	.ops = &smb_vbus_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+};
+
+static const struct regulator_desc smb_vconn_desc = {
+	.name = "smb2-vconn",
+	.of_match = of_match_ptr("smb2-vconn"),
+	.ops = &smb_vconn_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+};
+
 static int smb_register_regulators(struct smb_chip *chip)
 {
 	struct regulator_config config = { };
-	struct regulator_desc desc;
 
-	/* VBUS boost for the host role, consumed by dwc3-qcom and the port */
-	desc = (struct regulator_desc) {
-		.name = "smb2-vbus",
-		.of_match = of_match_ptr("smb2-vbus"),
-		.supply_name = "usb-otg-in",
-		.ops = &smb_vbus_ops,
-		.type = REGULATOR_VOLTAGE,
-		.owner = THIS_MODULE,
-	};
 	config.dev = chip->dev;
 	config.driver_data = chip;
 
-	chip->vbus_rdev = devm_regulator_register(chip->dev, &desc, &config);
+	chip->vbus_rdev = devm_regulator_register(chip->dev, &smb_vbus_desc, &config);
 	if (IS_ERR(chip->vbus_rdev))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->vbus_rdev),
 				     "failed to register smb2-vbus\n");
 
-	desc = (struct regulator_desc) {
-		.name = "smb2-vconn",
-		.of_match = of_match_ptr("smb2-vconn"),
-		.ops = &smb_vconn_ops,
-		.type = REGULATOR_VOLTAGE,
-		.owner = THIS_MODULE,
-	};
-
-	chip->vconn_rdev = devm_regulator_register(chip->dev, &desc, &config);
+	chip->vconn_rdev = devm_regulator_register(chip->dev, &smb_vconn_desc, &config);
 	if (IS_ERR(chip->vconn_rdev))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->vconn_rdev),
 				     "failed to register smb2-vconn\n");

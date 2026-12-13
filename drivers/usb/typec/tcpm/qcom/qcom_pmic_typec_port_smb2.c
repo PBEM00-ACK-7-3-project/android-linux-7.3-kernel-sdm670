@@ -16,6 +16,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -98,6 +99,7 @@ struct pmic_typec_port_smb2 {
 
 	struct smb_chip			*chip;		/* PD contract ICL vote */
 
+	struct mutex			role_lock;	/* role command sequencing */
 	spinlock_t			lock;	/* Register atomicity */
 };
 
@@ -115,7 +117,8 @@ int qcom_pmic_typec_vooc_sink_lock(bool sink_only)
 
 	desired = sink_only ? UFP_EN_CMD_BIT : 0;
 
-	guard(spinlock_irqsave)(&port->lock);
+	/* process context only: the caller holds a mutex across the latch */
+	guard(mutex)(&port->role_lock);
 
 	rc = regmap_read(port->regmap,
 			 port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL, &stat);
@@ -160,6 +163,11 @@ static irqreturn_t pmic_typec_port_smb2_isr(int irq, void *dev_id)
 	int ret;
 
 	guard(spinlock_irqsave)(&port->lock);
+
+	/* The shared VBUS IRQ can arrive before TCPM is registered.
+	 * Role detection starts when TCPM restarts the port state machine. */
+	if (!port->tcpm_port)
+		return IRQ_HANDLED;
 
 	ret = smb2_port_read_status4(port, &stat);
 	if (ret)
@@ -277,10 +285,40 @@ done:
 	return ret;
 }
 
+/* The FSM only raises the CC interrupt on a real state transition, so a
+ * role programmed while the port is already attached would never be
+ * reported to tcpm (its own PORT_RESET ignores CC changes and then waits
+ * for one). Every role (re)start therefore parks the FSM in idle first,
+ * the same sequence the vendor driver uses to switch roles. */
+static int smb2_port_role_restart(struct pmic_typec_port_smb2 *port,
+				   unsigned int val)
+{
+	unsigned int reg = port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL;
+	int rc;
+
+	guard(mutex)(&port->role_lock);
+
+	rc = regmap_update_bits(port->regmap, reg, TYPEC_POWER_ROLE_CMD_MASK,
+				TYPEC_DISABLE_CMD_BIT);
+	if (rc < 0)
+		return rc;
+
+	/* time the FSM needs to reach idle */
+	msleep(200);
+
+	rc = regmap_update_bits(port->regmap, reg, TYPEC_POWER_ROLE_CMD_MASK,
+				val);
+	if (rc < 0)
+		return rc;
+
+	return 0;
+}
+
 static int smb2_port_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
 {
 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
 	struct pmic_typec_port_smb2 *port = (struct pmic_typec_port_smb2 *)tcpm->pmic_typec_port;
+	unsigned int reg = port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL;
 	unsigned int val;
 	int rc;
 
@@ -294,17 +332,18 @@ static int smb2_port_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
 		val = DFP_EN_CMD_BIT;
 		break;
 	case TYPEC_CC_OPEN:
-		val = TYPEC_DISABLE_CMD_BIT;
-		break;
+		/* tcpm times out of its reset on its own; nothing to detect */
+		mutex_lock(&port->role_lock);
+		rc = regmap_update_bits(port->regmap, reg,
+					        TYPEC_POWER_ROLE_CMD_MASK,
+					        TYPEC_DISABLE_CMD_BIT);
+		mutex_unlock(&port->role_lock);
+		return rc;
 	default:
 		return -EINVAL;
 	}
 
-	guard(spinlock_irqsave)(&port->lock);
-	rc = regmap_update_bits(port->regmap,
-				port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
-				TYPEC_POWER_ROLE_CMD_MASK, val);
-
+	rc = smb2_port_role_restart(port, val);
 	dev_dbg(port->dev, "set_cc: cc %d role 0x%x rc %d\n", cc, val, rc);
 	return rc;
 }
@@ -351,7 +390,6 @@ static int smb2_port_start_toggling(struct tcpc_dev *tcpc,
 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
 	struct pmic_typec_port_smb2 *port = (struct pmic_typec_port_smb2 *)tcpm->pmic_typec_port;
 	unsigned int val;
-	int rc;
 
 	switch (port_type) {
 	case TYPEC_PORT_SRC:
@@ -367,14 +405,7 @@ static int smb2_port_start_toggling(struct tcpc_dev *tcpc,
 		break;
 	}
 
-	guard(spinlock_irqsave)(&port->lock);
-	rc = regmap_update_bits(port->regmap,
-				port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
-				TYPEC_POWER_ROLE_CMD_MASK, val);
-
-	dev_dbg(port->dev, "start_toggling: port_type %d role 0x%x rc %d\n",
-		port_type, val, rc);
-	return rc;
+	return smb2_port_role_restart(port, val);
 }
 
 static int smb2_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool sink)
@@ -433,34 +464,7 @@ static int smb2_port_set_current_limit(struct tcpc_dev *tcpc, u32 max_ma,
 static int smb2_port_start(struct pmic_typec *tcpm, struct tcpm_port *tcpm_port)
 {
 	struct pmic_typec_port_smb2 *port = (struct pmic_typec_port_smb2 *)tcpm->pmic_typec_port;
-	unsigned int stat = 0;
-	bool attached_sink;
 	int i, rc;
-
-	rc = smb2_port_read_status4(port, &stat);
-	if (rc)
-		stat = 0;
-	attached_sink = (stat & CC_ATTACHED_BIT) &&
-			!(stat & UFP_DFP_MODE_STATUS_BIT);
-
-	if (!attached_sink) {
-		/* reset the role machine for a clean DRP start */
-		guard(spinlock_irqsave)(&port->lock);
-		rc = regmap_update_bits(port->regmap,
-					port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
-					TYPEC_POWER_ROLE_CMD_MASK,
-					TYPEC_DISABLE_CMD_BIT);
-		if (rc)
-			return rc;
-		usleep_range(1000, 2000);
-		rc = regmap_update_bits(port->regmap,
-					port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
-					TYPEC_POWER_ROLE_CMD_MASK, 0);
-		if (rc)
-			return rc;
-	}
-
-	guard(spinlock_irqsave)(&port->lock);
 
 	/* try.sink DRP, legacy cable detection, interrupt sources */
 	rc = regmap_update_bits(port->regmap, port->base + TYPE_C_CFG_3,
@@ -484,21 +488,15 @@ static int smb2_port_start(struct pmic_typec *tcpm, struct tcpm_port *tcpm_port)
 	if (rc)
 		return rc;
 
+	/* Role programming is left to tcpm: its registration always runs
+	 * PORT_RESET and then asks this port to (re)start a role. */
 	port->tcpm_port = tcpm_port;
 
-	for (i = 0; i < port->nr_irqs; i++)
+	for (i = 0; i < port->nr_irqs; i++) {
+		/* the shared vbus line stays under the charger's enable */
+		if (port->irq_data[i].virq == PMIC_TYPEC_SMB2_VBUS_IRQ)
+			continue;
 		enable_irq(port->irq_data[i].irq);
-
-	/*
-	 * Booting into an already-attached port (PC serial line): hand the
-	 * live state to tcpm instead of cycling TYPEC_DISABLE, so the data
-	 * role and the console survive the probe.
-	 */
-	if (attached_sink) {
-		tcpm_vbus_change(port->tcpm_port);
-		tcpm_cc_change(port->tcpm_port);
-		dev_info(port->dev,
-			 "attached sink at start, smooth takeover\n");
 	}
 
 	return 0;
@@ -509,8 +507,12 @@ static void smb2_port_stop(struct pmic_typec *tcpm)
 	struct pmic_typec_port_smb2 *port = (struct pmic_typec_port_smb2 *)tcpm->pmic_typec_port;
 	int i;
 
-	for (i = 0; i < port->nr_irqs; i++)
+	for (i = 0; i < port->nr_irqs; i++) {
+		/* the shared vbus line stays under the charger's enable */
+		if (port->irq_data[i].virq == PMIC_TYPEC_SMB2_VBUS_IRQ)
+			continue;
 		disable_irq(port->irq_data[i].irq);
+	}
 }
 
 int qcom_pmic_typec_port_smb2_probe(struct platform_device *pdev,
@@ -521,6 +523,7 @@ int qcom_pmic_typec_port_smb2_probe(struct platform_device *pdev,
 {
 	struct pmic_typec_port_smb2_irq_data *irq_data;
 	struct pmic_typec_port_smb2 *port;
+	unsigned long irq_flags;
 	int i, ret, irq;
 
 	port = devm_kzalloc(&pdev->dev, sizeof(*port), GFP_KERNEL);
@@ -549,6 +552,7 @@ int qcom_pmic_typec_port_smb2_probe(struct platform_device *pdev,
 	port->regmap = regmap;
 	port->nr_irqs = res->nr_irqs;
 	port->irq_data = irq_data;
+	mutex_init(&port->role_lock);
 	spin_lock_init(&port->lock);
 
 	for (i = 0; i < res->nr_irqs; i++, irq_data++) {
@@ -559,11 +563,18 @@ int qcom_pmic_typec_port_smb2_probe(struct platform_device *pdev,
 		irq_data->port = port;
 		irq_data->irq = irq;
 		irq_data->virq = res->irq_params[i].virq;
-		/* usbin-plugin is shared with the charger driver */
+		/* usbin-plugin is requested shared by the charger when this
+		 * port is bound to the PMIC. A shared request must keep
+		 * auto-enable (IRQF_NO_AUTOEN is rejected on shared lines),
+		 * so the enable state of that line belongs to the charger
+		 * alone and is not touched in start/stop. */
+		if (res->irq_params[i].virq == PMIC_TYPEC_SMB2_VBUS_IRQ)
+			irq_flags = IRQF_ONESHOT | IRQF_SHARED;
+		else
+			irq_flags = IRQF_ONESHOT | IRQF_NO_AUTOEN;
 		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
 						pmic_typec_port_smb2_isr,
-						IRQF_ONESHOT | IRQF_NO_AUTOEN |
-						IRQF_SHARED,
+						irq_flags,
 						res->irq_params[i].irq_name,
 						irq_data);
 		if (ret)
