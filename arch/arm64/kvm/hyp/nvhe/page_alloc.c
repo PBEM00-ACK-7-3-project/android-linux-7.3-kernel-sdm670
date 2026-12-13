@@ -55,7 +55,10 @@ static struct hyp_page *__find_buddy_avail(struct hyp_pool *pool,
 {
 	struct hyp_page *buddy = __find_buddy_nocheck(pool, p, order);
 
-	if (!buddy || buddy->order != order || buddy->refcount)
+	if (!buddy)
+		return NULL;
+
+	if (buddy->order != order || hyp_refcount_get(buddy->refcount))
 		return NULL;
 
 	return buddy;
@@ -95,21 +98,15 @@ static void __hyp_attach_page(struct hyp_pool *pool,
 {
 	phys_addr_t phys = hyp_page_to_phys(p);
 	struct hyp_page *buddy;
-	bool coalesce = true;
 	u8 order = p->order;
-
-	/*
-	 * 'external' pages are never coalesced and their ->order field
-	 * untrusted as they bypass hyp_pool_init(). Enforce order-0.
-	 */
-	if (phys < pool->range_start || phys >= pool->range_end) {
-		order = 0;
-		coalesce = false;
-	}
 
 	memset(hyp_page_to_virt(p), 0, PAGE_SIZE << order);
 
-	if (!coalesce)
+	/*
+	 * 'external' pages are never coalesced. They bypass hyp_pool_init(), so
+	 * their order is set by the code admitting them to the pool.
+	 */
+	if (phys < pool->range_start || phys >= pool->range_end)
 		goto insert;
 
 	/*
@@ -150,8 +147,10 @@ static struct hyp_page *__hyp_extract_page(struct hyp_pool *pool,
 		 * __find_buddy_nocheck() to find it and inject it in the
 		 * free_list[n - 1], effectively splitting @p in half.
 		 */
+		buddy = __find_buddy_nocheck(pool, p, p->order - 1);
+		if (!buddy)
+			return p;
 		p->order--;
-		buddy = __find_buddy_nocheck(pool, p, p->order);
 		buddy->order = p->order;
 		page_add_to_list(buddy, &pool->free_area[buddy->order]);
 	}
@@ -161,33 +160,36 @@ static struct hyp_page *__hyp_extract_page(struct hyp_pool *pool,
 
 static void __hyp_put_page(struct hyp_pool *pool, struct hyp_page *p)
 {
-	if (hyp_page_ref_dec_and_test(p))
+	u64 free_pages;
+
+	if (hyp_refcount_dec(p->refcount) == 1) {
+		/*
+		 * The page is now "pending free". The elevated reference count
+		 * prevents anyone from trying to buddy-merge before we have
+		 * initialised the in-page list_head under the pool lock.
+		 */
+		hyp_spin_lock(&pool->lock);
+		WRITE_ONCE(p->refcount, 0);
+		free_pages = pool->free_pages + (1ULL << p->order);
 		__hyp_attach_page(pool, p);
+		WRITE_ONCE(pool->free_pages, free_pages);
+		hyp_spin_unlock(&pool->lock);
+	}
 }
 
-/*
- * Changes to the buddy tree and page refcounts must be done with the hyp_pool
- * lock held. If a refcount change requires an update to the buddy tree (e.g.
- * hyp_put_page()), both operations must be done within the same critical
- * section to guarantee transient states (e.g. a page with null refcount but
- * not yet attached to a free list) can't be observed by well-behaved readers.
- */
 void hyp_put_page(struct hyp_pool *pool, void *addr)
 {
 	struct hyp_page *p = hyp_virt_to_page(addr);
 
-	hyp_spin_lock(&pool->lock);
+	BUG_ON(p->order > pool->max_order);
 	__hyp_put_page(pool, p);
-	hyp_spin_unlock(&pool->lock);
 }
 
 void hyp_get_page(struct hyp_pool *pool, void *addr)
 {
 	struct hyp_page *p = hyp_virt_to_page(addr);
 
-	hyp_spin_lock(&pool->lock);
 	hyp_page_ref_inc(p);
-	hyp_spin_unlock(&pool->lock);
 }
 
 void hyp_split_page(struct hyp_page *p)
@@ -208,6 +210,7 @@ void *hyp_alloc_pages(struct hyp_pool *pool, u8 order)
 {
 	struct hyp_page *p;
 	u8 i = order;
+	u64 free_pages;
 
 	hyp_spin_lock(&pool->lock);
 
@@ -224,13 +227,30 @@ void *hyp_alloc_pages(struct hyp_pool *pool, u8 order)
 	p = __hyp_extract_page(pool, p, order);
 
 	hyp_set_page_refcounted(p);
+
+	free_pages = pool->free_pages - (1ULL << p->order);
+	WRITE_ONCE(pool->free_pages, free_pages);
 	hyp_spin_unlock(&pool->lock);
 
 	return hyp_page_to_virt(p);
 }
 
-int hyp_pool_init(struct hyp_pool *pool, u64 pfn, unsigned int nr_pages,
-		  unsigned int reserved_pages)
+/*
+ * Number of free pages, tracked on allocation and free instead of walking the
+ * free areas. Updates are under pool->lock, this read is not, so the value is
+ * a hint.
+ */
+u64 hyp_pool_free_pages(struct hyp_pool *pool)
+{
+	return READ_ONCE(pool->free_pages);
+}
+
+/*
+ * With @empty_alloc the pool starts without pages, which are attached later,
+ * so @nr_pages only sizes the free areas.
+ */
+static int __hyp_pool_init(struct hyp_pool *pool, u64 pfn, unsigned int nr_pages,
+			   unsigned int reserved_pages, bool empty_alloc)
 {
 	phys_addr_t phys = hyp_pfn_to_phys(pfn);
 	struct hyp_page *p;
@@ -241,6 +261,15 @@ int hyp_pool_init(struct hyp_pool *pool, u64 pfn, unsigned int nr_pages,
 			      get_order(nr_pages << PAGE_SHIFT));
 	for (i = 0; i <= pool->max_order; i++)
 		INIT_LIST_HEAD(&pool->free_area[i]);
+	pool->free_pages = 0;
+
+	if (empty_alloc) {
+		/* All pages are attached from outside. */
+		pool->range_start = -1ULL;
+		pool->range_end = 0;
+		return 0;
+	}
+
 	pool->range_start = phys;
 	pool->range_end = phys + (nr_pages << PAGE_SHIFT);
 
@@ -256,4 +285,15 @@ int hyp_pool_init(struct hyp_pool *pool, u64 pfn, unsigned int nr_pages,
 		__hyp_put_page(pool, &p[i]);
 
 	return 0;
+}
+
+int hyp_pool_init(struct hyp_pool *pool, u64 pfn, unsigned int nr_pages,
+		  unsigned int reserved_pages)
+{
+	return __hyp_pool_init(pool, pfn, nr_pages, reserved_pages, false);
+}
+
+int hyp_pool_init_empty(struct hyp_pool *pool, unsigned int nr_pages)
+{
+	return __hyp_pool_init(pool, 0, nr_pages, 0, true);
 }

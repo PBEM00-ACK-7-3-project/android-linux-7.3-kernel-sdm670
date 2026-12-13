@@ -60,6 +60,38 @@ DECLARE_HOOK(android_vh_rwsem_write_wait_finish,
 	TP_PROTO(struct rw_semaphore *sem),
 	TP_ARGS(sem));
 
+struct device;
+DECLARE_HOOK(android_vh_dpm_wait_start,
+	TP_PROTO(struct device *dev),
+	TP_ARGS(dev));
+DECLARE_HOOK(android_vh_dpm_wait_finish,
+	TP_PROTO(struct device *dev),
+	TP_ARGS(dev));
+
+struct irq_desc;
+DECLARE_HOOK(android_vh_sync_irq_wait_start,
+	TP_PROTO(struct irq_desc *desc),
+	TP_ARGS(desc));
+DECLARE_HOOK(android_vh_sync_irq_wait_finish,
+	TP_PROTO(struct irq_desc *desc),
+	TP_ARGS(desc));
+
+struct workqueue_struct;
+DECLARE_HOOK(android_vh_flush_wq_wait_start,
+	TP_PROTO(struct workqueue_struct *wq),
+	TP_ARGS(wq));
+DECLARE_HOOK(android_vh_flush_wq_wait_finish,
+	TP_PROTO(struct workqueue_struct *wq),
+	TP_ARGS(wq));
+
+struct work_struct;
+DECLARE_HOOK(android_vh_flush_work_wait_start,
+	TP_PROTO(struct work_struct *work),
+	TP_ARGS(work));
+DECLARE_HOOK(android_vh_flush_work_wait_finish,
+	TP_PROTO(struct work_struct *work),
+	TP_ARGS(work));
+
 struct task_struct;
 struct rq;
 DECLARE_HOOK(android_vh_sched_show_task,
@@ -69,6 +101,17 @@ DECLARE_HOOK(android_vh_sched_show_task,
 DECLARE_HOOK(android_vh_set_tsk_need_resched_lazy,
 	TP_PROTO(struct task_struct *p, struct rq *rq, int *need_lazy),
 	TP_ARGS(p, rq, need_lazy));
+
+DECLARE_HOOK(android_vh_lock_delay_schedule,
+	TP_PROTO(struct task_struct *prev, int sched_mode, bool *ext_slice),
+	TP_ARGS(prev, sched_mode, ext_slice));
+DECLARE_HOOK(android_vh_lock_task_fork,
+	TP_PROTO(struct task_struct *p),
+	TP_ARGS(p));
+DECLARE_HOOK(android_vh_lock_task_exit,
+	TP_PROTO(struct task_struct *p),
+	TP_ARGS(p));
+
 #endif /* _TRACE_HOOK_DTASK_H */
 /* This part must be outside protection */
 #include <trace/define_trace.h>

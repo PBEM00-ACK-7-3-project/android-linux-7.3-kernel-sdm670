@@ -23,6 +23,7 @@
 #include <net/tcp_ecn.h>
 #include <net/sock_reuseport.h>
 #include <net/addrconf.h>
+#include <trace/hooks/net.h>
 
 #if IS_ENABLED(CONFIG_IPV6)
 /* match_sk*_wildcard == true:  IPV6_ADDR_ANY equals to any IPv6 addresses
@@ -1258,6 +1259,8 @@ struct sock *inet_csk_clone_lock(const struct sock *sk,
 	inet_clone_ulp(req, newsk, priority);
 
 	security_inet_csk_clone(newsk, req);
+
+	trace_android_vh_inet_csk_clone_lock(newsk);
 
 	return newsk;
 }

@@ -54,6 +54,7 @@ _COMMON_GKI_MODULES_LIST = [
     "drivers/virtio/virtio_pci.ko",
     "drivers/virtio/virtio_pci_legacy_dev.ko",
     "drivers/virtio/virtio_pci_modern_dev.ko",
+    "fs/incfs/incrementalfs.ko",
     "fs/netfs/netfs.ko",
     "kernel/kheaders.ko",
     "lib/crc/crc-ccitt.ko",
@@ -98,7 +99,6 @@ _RUST_GKI_MODULES_LIST = [
 
 _ARM_GKI_MODULES_LIST = [
     # keep sorted
-    "drivers/ptp/ptp_kvm.ko",
 ]
 
 _ARM64_GKI_MODULES_LIST = [
@@ -110,19 +110,16 @@ _ARM64_GKI_MODULES_LIST = [
     "drivers/hwtracing/coresight/coresight-funnel.ko",
     "drivers/hwtracing/coresight/coresight-replicator.ko",
     "drivers/hwtracing/coresight/coresight-trbe.ko",
-    "drivers/ptp/ptp_kvm.ko",
 ]
 
 _X86_GKI_MODULES_LIST = [
     # keep sorted
     "drivers/power/sequencing/pwrseq-core.ko",
-    "drivers/ptp/ptp_kvm.ko",
 ]
 
 _X86_64_GKI_MODULES_LIST = [
     # keep sorted
     "drivers/power/sequencing/pwrseq-core.ko",
-    "drivers/ptp/ptp_kvm.ko",
 ]
 
 def _apply(map_each, lst):

@@ -25,6 +25,7 @@ load(
     "ddk_headers",
     "ddk_headers_archive",
     "initramfs",
+    "kernel_abi",
     "kernel_build",
     "kernel_compile_commands",
     "kernel_kythe",
@@ -201,6 +202,10 @@ filegroup(
     name = "aarch64_additional_kmi_symbol_lists",
     srcs = [
         # keep sorted
+        "gki/aarch64/symbols/db845c",
+        "gki/aarch64/symbols/desktop",
+        "gki/aarch64/symbols/kunit",
+        "gki/aarch64/symbols/virtual_device",
     ],
     visibility = ["//visibility:public"],
 )
@@ -288,6 +293,9 @@ filegroup(
     name = "x86_64_additional_kmi_symbol_lists",
     srcs = [
         # keep sorted
+        "gki/x86_64/symbols/desktop",
+        "gki/x86_64/symbols/kunit",
+        "gki/x86_64/symbols/virtual_device",
     ],
     visibility = ["//visibility:public"],
 )
@@ -435,15 +443,25 @@ kernel_build(
     defconfig = "arch/arm64/configs/microdroid_defconfig",
     make_goals = [
         "Image",
+        "modules",
     ],
     makefile = ":Makefile",
+    module_outs = [
+        "drivers/dma-buf/heaps/system_heap.ko",
+    ],
     pahole = ":pahole",
+)
+
+kernel_modules_install(
+    name = "kernel_aarch64_microdroid_modules_install",
+    kernel_build = ":kernel_aarch64_microdroid",
 )
 
 pkg_files(
     name = "kernel_aarch64_microdroid_dist_files",
     srcs = [
         ":kernel_aarch64_microdroid",
+        ":kernel_aarch64_microdroid_modules_install",
     ],
     strip_prefix = strip_prefix.files_only(),
     visibility = ["//visibility:private"],
@@ -854,8 +872,10 @@ kernel_build(
     arch = "arm64",
     # Enable mixed build.
     base_kernel = ":kernel_aarch64",
+    collect_unstripped_modules = True,
     defconfig = "arch/arm64/configs/gki_defconfig",
     generate_out_targets = False,
+    kmi_symbol_list = "gki/aarch64/symbols/db845c",
     make_goals = [
         "modules",
         "qcom/qrb5165-rb5.dtb",
@@ -879,6 +899,11 @@ kernel_build(
         "//build/kernel/kleaf:debug_is_true": False,
         "//conditions:default": True,
     }),
+)
+
+kernel_abi(
+    name = "db845c_abi",
+    kernel_build = ":db845c",
 )
 
 kernel_modules_install(
@@ -1320,10 +1345,10 @@ cc_library(
     hdrs = glob([
         "tools/lib/bpf/*.h",
     ]),
-    implementation_deps = [":tools_includes"],
     strip_include_prefix = "tools/lib",
     visibility = ["//visibility:public"],
     deps = ["//prebuilts/kernel-build-tools:imported_libs"],
+    implementation_deps = [":tools_includes"],
 )
 
 pahole(
@@ -1495,6 +1520,24 @@ ddk_headers(
 # Implementation details for DDK headers. The targets below cannot be directly
 # depended on by DDK modules.
 
+# Headers for building pKVM modules. They are for pKVM only so not added to
+# all_headers_aarch64.
+ddk_headers(
+    name = "pkvm_headers_aarch64",
+    hdrs = [
+        "arch/arm64/kvm/hyp/include/nvhe/iommu.h",
+        "arch/arm64/kvm/hyp/include/nvhe/refcount.h",
+        "arch/arm64/kvm/hyp/include/nvhe/spinlock.h",
+        "arch/arm64/kvm/hyp/include/nvhe/trace/define_events.h",
+        "arch/arm64/kvm/hyp/include/nvhe/trace/trace.h",
+        "arch/arm64/kvm/hyp/include/nvhe/trap_handler.h",
+    ],
+    includes = [
+        "arch/arm64/kvm/hyp/include",
+    ],
+    visibility = ["//visibility:private"],
+)
+
 # Headers needed to include drivers/usb/host/xhci.h.
 ddk_headers(
     name = "xhci_headers",
@@ -1557,6 +1600,7 @@ ddk_headers(
         ":all_headers_allowlist_aarch64_globs",
         ":all_headers_allowlist_common_globs",
         ":all_headers_allowlist_exynos",
+        ":pkvm_headers_aarch64",
         ":xhci_headers",
     ],
     # The list of include directories where source files can #include headers

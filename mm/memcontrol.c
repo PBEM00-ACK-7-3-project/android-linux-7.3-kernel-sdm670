@@ -510,6 +510,7 @@ unsigned long lruvec_page_state(struct lruvec *lruvec, enum node_stat_item idx)
 #endif
 	return x;
 }
+EXPORT_SYMBOL_GPL(lruvec_page_state);
 
 /**
  * lruvec_page_state_monotonic - non-clamping lruvec stat read for delta sampling
@@ -1014,6 +1015,23 @@ void mod_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx,
 	mod_node_page_state(lruvec_pgdat(lruvec), idx, val);
 
 	/* Update memcg and lruvec */
+	if (!mem_cgroup_disabled())
+		mod_memcg_lruvec_state(lruvec, idx, val);
+}
+EXPORT_SYMBOL_GPL(mod_lruvec_state);
+
+/**
+ * mod_lruvec_state_memcg_only - update only memcg lruvec memory statistics
+ * @lruvec: the lruvec
+ * @idx: the stat item
+ * @val: delta to add to the counter, can be negative
+ *
+ * Unlike mod_lruvec_state(), this updates the per-cgroup and per-lruvec
+ * counters but leaves the per-node counter untouched.
+ */
+void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+				 enum node_stat_item idx, int val)
+{
 	if (!mem_cgroup_disabled())
 		mod_memcg_lruvec_state(lruvec, idx, val);
 }
@@ -1552,6 +1570,7 @@ void mem_cgroup_update_lru_size(struct lruvec *lruvec, enum lru_list lru,
 	if (nr_pages > 0)
 		*lru_size += nr_pages;
 }
+EXPORT_SYMBOL_GPL(mem_cgroup_update_lru_size);
 
 /**
  * mem_cgroup_margin - calculate chargeable space of a memory cgroup
@@ -4061,6 +4080,7 @@ struct mem_cgroup *mem_cgroup_from_private_id(unsigned short id)
 	WARN_ON_ONCE(!rcu_read_lock_held());
 	return xa_load(&mem_cgroup_private_ids, id);
 }
+EXPORT_SYMBOL_GPL(mem_cgroup_from_private_id);
 
 struct mem_cgroup *mem_cgroup_get_from_id(u64 id)
 {

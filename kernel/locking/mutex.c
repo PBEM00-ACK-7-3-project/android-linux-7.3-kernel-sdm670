@@ -34,6 +34,9 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/lock.h>
 
+#undef CREATE_TRACE_POINTS
+#include <trace/hooks/dtask.h>
+
 #ifndef CONFIG_PREEMPT_RT
 #include "mutex.h"
 
@@ -689,6 +692,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 	}
 
 	raw_spin_lock(&current->blocked_lock);
+	trace_android_vh_mutex_wait_start(lock);
 	__set_task_blocked_on(current, lock, BO_T_MUTEX);
 	set_current_state(state);
 	trace_contention_begin(lock, LCB_F_MUTEX);
@@ -772,6 +776,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 	}
 	__clear_task_blocked_on(current, lock);
 	__set_current_state(TASK_RUNNING);
+	trace_android_vh_mutex_wait_finish(lock);
 	raw_spin_unlock(&current->blocked_lock);
 
 	if (ww_ctx) {
@@ -802,6 +807,7 @@ skip_wait:
 err:
 	clear_task_blocked_on(current, lock);
 	__set_current_state(TASK_RUNNING);
+	trace_android_vh_mutex_wait_finish(lock);
 	__mutex_remove_waiter(lock, &waiter);
 err_early_kill:
 	WARN_ON(get_task_blocked_on(current));
@@ -1009,7 +1015,7 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 		MUTEX_WARN_ON(__owner_task(owner) != current);
 		MUTEX_WARN_ON(owner & MUTEX_FLAG_PICKUP);
 
-		if (sched_proxy_exec() && current->blocked_donor) {
+		if (sched_proxy_exec() && READ_ONCE(current->blocked_donor)) {
 			/* force handoff if we have a blocked_donor */
 			owner = MUTEX_FLAG_HANDOFF;
 			break;
@@ -1045,7 +1051,7 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 			if (next_lock == lock) {
 				next = get_task_struct(donor);
 				__clear_task_blocked_on(next, lock);
-				current->blocked_donor = NULL;
+				WRITE_ONCE(current->blocked_donor, NULL);
 			}
 			raw_spin_unlock(&donor->blocked_lock);
 		}

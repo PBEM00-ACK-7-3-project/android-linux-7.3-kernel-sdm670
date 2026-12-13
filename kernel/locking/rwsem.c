@@ -32,6 +32,7 @@
 
 #ifndef CONFIG_PREEMPT_RT
 #include "lock_events.h"
+#include <trace/hooks/dtask.h>
 
 /*
  * The least significant 2 bits of the owner value has the following
@@ -430,6 +431,17 @@ struct rwsem_waiter *next_waiter(const struct rw_semaphore *sem,
 	return next;
 }
 
+static inline void rwsem_clear_curr_donor(struct task_struct *tsk)
+{
+	if (!sched_proxy_exec() || READ_ONCE(current->blocked_donor) != tsk)
+		return;
+
+	raw_spin_lock(&current->blocked_lock);
+	if (current->blocked_donor == tsk)
+		WRITE_ONCE(current->blocked_donor, NULL);
+	raw_spin_unlock(&current->blocked_lock);
+}
+
 /*
  * handle the lock release when processes blocked on it that can now run
  * - if we come here from up_xxxx(), then the RWSEM_FLAG_WAITERS bit must
@@ -499,9 +511,8 @@ static void rwsem_mark_wake(struct rw_semaphore *sem,
 			 */
 			raw_spin_lock(&waiter->task->blocked_lock);
 			__clear_task_blocked_on(waiter->task, sem);
-			if (waiter->task == current->blocked_donor)
-				current->blocked_donor = NULL;
 			raw_spin_unlock(&waiter->task->blocked_lock);
+			rwsem_clear_curr_donor(waiter->task);
 			wake_q_add(wake_q, waiter->task);
 			lockevent_inc(rwsem_wake_writer);
 		}
@@ -634,9 +645,8 @@ static void rwsem_mark_wake(struct rw_semaphore *sem,
 		 */
 		raw_spin_lock(&tsk->blocked_lock);
 		__clear_task_blocked_on(tsk, sem);
-		if (tsk == current->blocked_donor)
-			current->blocked_donor = NULL;
 		raw_spin_unlock(&tsk->blocked_lock);
+		rwsem_clear_curr_donor(tsk);
 		get_task_struct(tsk);
 
 		/*
@@ -1175,6 +1185,7 @@ queue:
 
 	blocked_on_set = false;
 	/* wait to be given the lock */
+	trace_android_vh_rwsem_read_wait_start(sem);
 	for (;;) {
 		if (!smp_load_acquire(&waiter.task)) {
 			/* Matches rwsem_mark_wake()'s smp_store_release(). */
@@ -1207,6 +1218,7 @@ queue:
 		hung_task_clear_blocker();
 
 	__set_current_state(TASK_RUNNING);
+	trace_android_vh_rwsem_read_wait_finish(sem);
 	lockevent_inc(rwsem_rlock);
 	trace_contention_end(sem, 0);
 	return sem;
@@ -1214,6 +1226,7 @@ queue:
 out_nolock:
 	rwsem_del_wake_waiter(sem, &waiter, &wake_q);
 	__set_current_state(TASK_RUNNING);
+	trace_android_vh_rwsem_read_wait_finish(sem);
 	lockevent_inc(rwsem_rlock_fail);
 	trace_contention_end(sem, -EINTR);
 	return ERR_PTR(-EINTR);
@@ -1267,6 +1280,7 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 	}
 
 	/* wait until we successfully acquire the lock */
+	trace_android_vh_rwsem_write_wait_start(sem);
 	set_current_state(state);
 	trace_contention_begin(sem, LCB_F_WRITE);
 	blocked_on_set = false;
@@ -1322,6 +1336,7 @@ trylock_again:
 		hung_task_clear_blocker();
 
 	__set_current_state(TASK_RUNNING);
+	trace_android_vh_rwsem_write_wait_finish(sem);
 	raw_spin_unlock_irq(&sem->wait_lock);
 	lockevent_inc(rwsem_wlock);
 	trace_contention_end(sem, 0);
@@ -1329,6 +1344,7 @@ trylock_again:
 
 out_nolock:
 	__set_current_state(TASK_RUNNING);
+	trace_android_vh_rwsem_write_wait_finish(sem);
 	raw_spin_lock_irq(&sem->wait_lock);
 	rwsem_del_wake_waiter(sem, &waiter, &wake_q);
 	lockevent_inc(rwsem_wlock_fail);

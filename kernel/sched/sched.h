@@ -1402,6 +1402,8 @@ struct rq {
 #endif
 
 	atomic_t		nr_iowait;
+
+	ANDROID_OEM_DATA_ARRAY(1, 16);
 } __no_randomize_layout;
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -2556,6 +2558,8 @@ static inline int task_on_rq_migrating(struct task_struct *p)
 #define WF_RQ_SELECTED		0x80 /* ->select_task_rq() was called */
 #define WF_TTWU_RQ		0x100 /* Wakeup completed through ttwu_runnable() */
 
+#define WF_ANDROID_VENDOR	0x1000 /* Vendor specific for Android */
+
 static_assert(WF_EXEC == SD_BALANCE_EXEC);
 static_assert(WF_FORK == SD_BALANCE_FORK);
 static_assert(WF_TTWU == SD_BALANCE_WAKE);
@@ -2978,6 +2982,7 @@ static inline struct task_struct *get_push_task(struct rq *rq)
 }
 
 extern int push_cpu_stop(void *arg);
+extern int active_load_balance_cpu_stop(void *data);
 
 extern unsigned long __read_mostly max_load_balance_interval;
 #ifdef CONFIG_CPU_IDLE
@@ -4311,6 +4316,8 @@ extern struct balance_callback *splice_balance_callbacks(struct rq *rq);
 extern void __balance_callbacks(struct rq *rq, struct rq_flags *rf);
 extern void balance_callbacks(struct rq *rq, struct balance_callback *head);
 
+extern struct task_struct *pick_task(struct rq *rq, struct rq_flags *rf);
+
 /*
  * The 'sched_change' pattern is the safe, easy and slow way of changing a
  * task's scheduling properties. It dequeues a task, such that the scheduler
@@ -4348,5 +4355,14 @@ DEFINE_CLASS(sched_change, struct sched_change_ctx *,
 DEFINE_CLASS_IS_UNCONDITIONAL(sched_change)
 
 #include "ext/ext.h"
+
+#ifdef CONFIG_RT_SOFTIRQ_AWARE_SCHED
+extern bool cpu_busy_with_softirqs(int cpu);
+#else
+static inline bool cpu_busy_with_softirqs(int cpu)
+{
+	return false;
+}
+#endif /* CONFIG_RT_SOFTIRQ_AWARE_SCHED */
 
 #endif /* _KERNEL_SCHED_SCHED_H */

@@ -54,6 +54,7 @@ config GKI_HIDDEN_SND_CONFIGS
 	select SND_PCM_ELD
 	select SND_JACK
 	select SND_JACK_INPUT_DEV
+	select ACPI_NHLT if (ACPI)
 	select SND_INTEL_NHLT if (ACPI)
 	help
 	  Dummy config option used to enable hidden SND configs.
@@ -120,7 +121,7 @@ config GKI_HIDDEN_X86_CONFIGS
 # drivers, so it is lower impact to disable IOMMU_IO_PGTABLE_LPAE here
 config GKI_HIDDEN_QCOM_CONFIGS
 	bool "Hidden QCOM configs needed for GKI"
-	select QCOM_SMEM_STATE
+	select QCOM_SMEM_STATE if (ARCH_QCOM)
 	select QCOM_GDSC if (ARCH_QCOM)
 	select IOMMU_IO_PGTABLE_LPAE if (ARCH_QCOM && 64BIT)
 	select INTERCONNECT_QCOM if (ARCH_QCOM)
