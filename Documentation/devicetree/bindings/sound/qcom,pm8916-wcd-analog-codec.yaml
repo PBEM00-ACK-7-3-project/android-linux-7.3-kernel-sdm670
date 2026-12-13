@@ -4,26 +4,61 @@
 $id: http://devicetree.org/schemas/sound/qcom,pm8916-wcd-analog-codec.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Qualcomm PM8916 WCD Analog Audio Codec
+title: Qualcomm PM8916 and PM660L WCD Analog Audio Codec
 
 maintainers:
   - Konrad Dybcio <konradybcio@kernel.org>
 
-description:
-  The analog WCD audio codec found on Qualcomm PM8916 PMIC.
+description: |
+  The analog WCD audio codecs found on Qualcomm PM8916 and related PMICs.
+  PM660L has separate charge-pump and power-amplifier supply consumers,
+  normally both connected to PM660 S4. Microphone bias uses PM660L L1,
+  PM660 L10, then PM660L L7, enabled in that order on demand. These supplies
+  are not dependencies of the playback paths. The digital codec is separate.
+
+allOf:
+  - $ref: dai-common.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,pm660l-wcd-analog-codec
+    then:
+      required:
+        - cdc-vdda-cp-supply
+        - cdc-vdd-pa-supply
+        - cdc-vdd-l1-supply
+        - cdc-vdda18-l10-supply
+        - vdd-micbias-supply
+        - interrupts
+        - interrupt-names
+        - qcom,mbhc-vthreshold-low
+        - qcom,mbhc-vthreshold-high
+        - qcom,micbias-lvl
+        - "#sound-dai-cells"
+      properties:
+        vdd-cdc-io-supply: false
+        vdd-cdc-tx-rx-cx-supply: false
+        qcom,micbias-lvl:
+          maximum: 2800
+    else:
+      properties:
+        cdc-vdda-cp-supply: false
+        cdc-vdd-pa-supply: false
+        cdc-vdd-l1-supply: false
+        cdc-vdda18-l10-supply: false
 
 properties:
   compatible:
     oneOf:
-      - items:
-          - enum:
-              - qcom,pm660l-wcd-analog-codec
-          - const: qcom,pm8953-wcd-analog-codec
-
       - enum:
+          - qcom,pm660l-wcd-analog-codec
           - qcom,pm8916-wcd-analog-codec
           - qcom,pm8950-wcd-analog-codec
           - qcom,pm8953-wcd-analog-codec
+      - items:
+          - const: qcom,pm660l-wcd-analog-codec
+          - const: qcom,pm8953-wcd-analog-codec
 
   reg:
     maxItems: 1
@@ -54,8 +89,29 @@ properties:
   vdd-cdc-tx-rx-cx-supply:
     description: 1.8V SIDO buck supply
 
+  cdc-vdda-cp-supply:
+    description: |
+      PM660L charge-pump supply, normally PM660 S4. The consumer requests
+      1.90 to 2.05 V and a 50 mA load while the component is bound.
+
+  cdc-vdd-pa-supply:
+    description: |
+      PM660L power-amplifier supply, normally the same PM660 S4 rail as
+      cdc-vdda-cp. This separate consumer requests 2.04 V and 260 mA.
+
+  cdc-vdd-l1-supply:
+    description: PM660L L1, 0.88 V at 30 mA, enabled before L10 for microphone bias.
+
+  cdc-vdda18-l10-supply:
+    description: PM660 L10, 1.8 V at 30 mA, enabled after L1 for microphone bias.
+
   vdd-micbias-supply:
-    description: micbias supply
+    description: |
+      Microphone bias supply. On PM660L this is L7, requested at 3.088 V
+      and 5 mA, enabled after L1 and L10. This is the supply voltage, not
+      the microphone bias output voltage selected by qcom,micbias-lvl.
+
+  sound-name-prefix: true
 
   qcom,mbhc-vthreshold-low:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -64,6 +120,8 @@ properties:
       headset when MBHC is powered by an internal current source.
     minItems: 5
     maxItems: 5
+    items:
+      maximum: 798
 
   qcom,mbhc-vthreshold-high:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -72,11 +130,17 @@ properties:
       headset when MBHC is powered from micbias.
     minItems: 5
     maxItems: 5
+    items:
+      maximum: 798
 
   qcom,micbias-lvl:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
-      Voltage (mV) for Mic Bias
+      Microphone bias output voltage in mV, in 50 mV steps. PM660L is
+      limited to 2800 mV with its 3.088 V input supply.
+    minimum: 1600
+    maximum: 3150
+    multipleOf: 50
 
   qcom,hphl-jack-type-normally-open:
     type: boolean
@@ -102,6 +166,7 @@ properties:
 
   "#sound-dai-cells":
     const: 1
+    description: DAI 0 is PDM receive (playback), DAI 1 is PDM transmit (capture).
 
 required:
   - compatible

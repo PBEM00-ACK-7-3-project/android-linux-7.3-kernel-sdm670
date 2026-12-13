@@ -5,6 +5,10 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
+#include <linux/kfifo.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/regulator/consumer.h>
 #include <linux/types.h>
 #include <linux/of.h>
@@ -188,6 +192,8 @@
 					CDC_A_MBHC_BTN_VREF_FINE_MASK)
 #define CDC_A_MBHC_RESULT_1		(0xf158)
 #define CDC_A_MBHC_RESULT_1_BTN_RESULT_MASK	GENMASK(4, 0)
+#define CDC_A_MBHC_RESULT_2		(0xf159)
+#define CDC_A_MBHC_RESULT_2_SWITCH_REMOVE	BIT(4)
 #define CDC_A_TX_1_EN			(0xf160)
 #define CDC_A_TX_2_EN			(0xf161)
 #define CDC_A_TX_1_2_TEST_CTL_1		(0xf162)
@@ -283,7 +289,7 @@
 
 static int btn_mask = SND_JACK_BTN_0 | SND_JACK_BTN_1 |
 	       SND_JACK_BTN_2 | SND_JACK_BTN_3 | SND_JACK_BTN_4;
-static int hs_jack_mask = SND_JACK_HEADPHONE | SND_JACK_HEADSET;
+static int hs_jack_mask = SND_JACK_HEADSET | SND_JACK_MECHANICAL;
 
 static const char * const supply_names[] = {
 	"vdd-cdc-io",
@@ -292,20 +298,78 @@ static const char * const supply_names[] = {
 
 #define MBHC_MAX_BUTTONS	(5)
 
+enum pm8916_mbhc_irq {
+	MBHC_SWITCH,
+	MBHC_PRESS,
+	MBHC_RELEASE,
+	MBHC_NUM_IRQS,
+};
+
+enum pm660l_supply {
+	PM660L_VDDA_CP,
+	PM660L_VDD_PA,
+	PM660L_VDD_L1,
+	PM660L_VDDA18_L10,
+	PM660L_MICBIAS,
+	PM660L_NUM_SUPPLIES,
+};
+
+static const struct pm660l_supply_config {
+	const char *name;
+	int min_uv;
+	int max_uv;
+	int load_ua;
+} pm660l_supply_config[] = {
+	[PM660L_VDDA_CP] = { "cdc-vdda-cp", 1900000, 2050000, 50000 },
+	[PM660L_VDD_PA] = { "cdc-vdd-pa", 2040000, 2040000, 260000 },
+	[PM660L_VDD_L1] = { "cdc-vdd-l1", 880000, 880000, 30000 },
+	[PM660L_VDDA18_L10] = { "cdc-vdda18-l10", 1800000, 1800000, 30000 },
+	[PM660L_MICBIAS] = { "vdd-micbias", 3088000, 3088000, 5000 },
+};
+
+struct pm660l_supply_state {
+	struct regulator *regulator;
+	bool enabled;
+	bool voltage_set;
+	bool load_set;
+};
+
 struct wcd_reg_seq {
 	const struct reg_default *seq;
 	int seq_size;
+	bool pm660l;
 };
 
 struct pm8916_wcd_analog_priv {
 	u16 pmic_rev;
 	u16 codec_version;
-	bool	mbhc_btn_enabled;
-	/* special event to detect accessory type */
-	int	mbhc_btn0_released;
-	bool	detect_accessory_type;
-	struct clk *mclk;
+	bool pm660l;
+	bool mbhc_btn_enabled;
+	bool mbhc_running;
+	bool mbhc_btn0_pressed;
+	bool mbhc_btn0_released;
+	bool detect_accessory_type;
+	bool inserted;
+	bool initial_detection;
+	bool irqs_enabled;
+	unsigned long detect_deadline;
+	unsigned long irq_pending;
+	unsigned int jack_status;
+	/* Ordered samples preserve a press/release pair before work can run. */
+	DECLARE_KFIFO(buttons, unsigned int, 16);
+	int irqs[MBHC_NUM_IRQS];
+	/* Serializes attach/detach; never acquired by IRQs or DAPM events. */
+	struct mutex jack_lock;
+	/* Protects MBHC register changes against microphone bias events. */
+	struct mutex mbhc_lock;
+	struct mutex supply_lock;
+	bool micbias_dapm;
+	bool micbias_mbhc;
+	struct delayed_work mbhc_work;
+	struct device *dev;
+	struct regmap *regmap;
 	struct snd_soc_component *component;
+	struct pm660l_supply_state pm660l_supplies[PM660L_NUM_SUPPLIES];
 	struct regulator_bulk_data supplies[ARRAY_SIZE(supply_names)];
 	struct snd_soc_jack *jack;
 	bool hphl_jack_type_normally_open;
@@ -356,74 +420,97 @@ static const struct snd_kcontrol_new pm8916_wcd_analog_snd_controls[] = {
 	SOC_SINGLE_TLV("ADC3 Volume", CDC_A_TX_3_EN, 3, 8, 0, analog_gain),
 };
 
-static void pm8916_wcd_analog_micbias_enable(struct snd_soc_component *component)
-{
-	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
+static int pm8916_mbhc_configure_bias(struct pm8916_wcd_analog_priv *priv,
+				    bool micbias2_enabled);
 
-	snd_soc_component_update_bits(component, CDC_A_MICB_1_CTL,
-			    MICB_1_CTL_EXT_PRECHARG_EN_MASK |
-			    MICB_1_CTL_INT_PRECHARG_BYP_MASK,
-			    MICB_1_CTL_INT_PRECHARG_BYP_EXT_PRECHRG_SEL
-			    | MICB_1_CTL_EXT_PRECHARG_EN_ENABLE);
+static int pm8916_wcd_analog_micbias_enable(struct pm8916_wcd_analog_priv *wcd)
+{
+	unsigned int mask = MICB_1_CTL_EXT_PRECHARG_EN_MASK |
+			    MICB_1_CTL_INT_PRECHARG_BYP_MASK;
+	int ret, err;
+
+	ret = regmap_update_bits(wcd->regmap, CDC_A_MICB_1_CTL, mask, mask);
+	if (ret)
+		return ret;
 
 	if (wcd->micbias_mv) {
-		snd_soc_component_update_bits(component, CDC_A_MICB_1_VAL,
-				    MICB_1_VAL_MICB_OUT_VAL_MASK,
-				    MICB_VOLTAGE_REGVAL(wcd->micbias_mv));
-		/*
-		 * Special headset needs MICBIAS as 2.7V so wait for
-		 * 50 msec for the MICBIAS to reach 2.7 volts.
-		 */
-		if (wcd->micbias_mv >= 2700)
+		ret = regmap_update_bits(wcd->regmap, CDC_A_MICB_1_VAL,
+					MICB_1_VAL_MICB_OUT_VAL_MASK,
+					MICB_VOLTAGE_REGVAL(wcd->micbias_mv));
+		/* Allow high-voltage headset bias to settle. */
+		if (!ret && wcd->micbias_mv >= 2700)
 			msleep(50);
 	}
 
-	snd_soc_component_update_bits(component, CDC_A_MICB_1_CTL,
-			    MICB_1_CTL_EXT_PRECHARG_EN_MASK |
-			    MICB_1_CTL_INT_PRECHARG_BYP_MASK, 0);
-
+	err = regmap_update_bits(wcd->regmap, CDC_A_MICB_1_CTL, mask, 0);
+	return ret ?: err;
 }
 
 static int pm8916_wcd_analog_enable_micbias(struct snd_soc_component *component,
-					    int event, unsigned int cap_mode)
+					  int event, bool bias2)
 {
-	switch (event) {
-	case SND_SOC_DAPM_POST_PMU:
-		pm8916_wcd_analog_micbias_enable(component);
-		snd_soc_component_update_bits(component, CDC_A_MICB_1_EN,
-				    MICB_1_EN_BYP_CAP_MASK, cap_mode);
-		break;
-	}
+	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
+	unsigned int micb1, micb2, cap_mode = MICB_1_EN_NO_EXT_BYP_CAP;
+	int ret;
 
-	return 0;
+	mutex_lock(&wcd->mbhc_lock);
+	if (event == SND_SOC_DAPM_PRE_PMU) {
+		/* CAF enables TX1 external/internal bias routing, but not External2. */
+		ret = wcd->pm660l && !bias2 ?
+			regmap_update_bits(wcd->regmap, CDC_A_TX_1_2_ATEST_CTL_2,
+					   BIT(1), BIT(1)) : 0;
+		goto out;
+	}
+	if (event == SND_SOC_DAPM_POST_PMU) {
+		ret = pm8916_wcd_analog_micbias_enable(wcd);
+		if (ret)
+			goto out;
+	}
+	ret = regmap_read(wcd->regmap, CDC_A_MICB_1_EN, &micb1);
+	if (ret)
+		goto out;
+	ret = regmap_read(wcd->regmap, CDC_A_MICB_2_EN, &micb2);
+	if (ret)
+		goto out;
+	/* The bypass-capacitor bit is shared by both microphone biases. */
+	if (((micb1 & MICB_1_EN_MICB_ENABLE) && !wcd->micbias1_cap_mode) ||
+	    ((micb2 & CDC_A_MICB_2_EN_ENABLE) && !wcd->micbias2_cap_mode))
+		cap_mode = MICB_1_EN_EXT_BYP_CAP;
+	ret = regmap_update_bits(wcd->regmap, CDC_A_MICB_1_EN,
+				MICB_1_EN_BYP_CAP_MASK, cap_mode);
+	if (!ret && bias2 && wcd->mbhc_running)
+		ret = pm8916_mbhc_configure_bias(wcd, micb2 & CDC_A_MICB_2_EN_ENABLE);
+out:
+	mutex_unlock(&wcd->mbhc_lock);
+	return ret;
 }
+
 
 static int pm8916_wcd_analog_enable_micbias_int(struct snd_soc_dapm_widget *w,
 						struct snd_kcontrol *kcontrol,
 						int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
+	int ret = 0;
 
-	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		snd_soc_component_update_bits(component, CDC_A_MICB_1_EN,
-				    MICB_1_EN_OPA_STG2_TAIL_CURR_MASK,
-				    MICB_1_EN_OPA_STG2_TAIL_CURR_1_60UA);
-		break;
-	}
-
-	return 0;
+	mutex_lock(&wcd->mbhc_lock);
+	if (event == SND_SOC_DAPM_PRE_PMU)
+		ret = regmap_update_bits(wcd->regmap, CDC_A_MICB_1_EN,
+					MICB_1_EN_OPA_STG2_TAIL_CURR_MASK,
+					MICB_1_EN_OPA_STG2_TAIL_CURR_1_60UA);
+	mutex_unlock(&wcd->mbhc_lock);
+	return ret;
 }
+
 
 static int pm8916_wcd_analog_enable_micbias1(struct snd_soc_dapm_widget *w,
 					     struct snd_kcontrol *kcontrol,
 					     int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
-	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
 
-	return pm8916_wcd_analog_enable_micbias(component, event,
-						wcd->micbias1_cap_mode);
+	return pm8916_wcd_analog_enable_micbias(component, event, false);
 }
 
 static int pm8916_wcd_analog_enable_micbias2(struct snd_soc_dapm_widget *w,
@@ -431,109 +518,130 @@ static int pm8916_wcd_analog_enable_micbias2(struct snd_soc_dapm_widget *w,
 					     int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
-	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
 
-	return pm8916_wcd_analog_enable_micbias(component, event,
-						wcd->micbias2_cap_mode);
+	return pm8916_wcd_analog_enable_micbias(component, event, true);
 
 }
 
+/* Called with mbhc_lock held; also used when external MIC_BIAS2 is active. */
 static int pm8916_mbhc_configure_bias(struct pm8916_wcd_analog_priv *priv,
 				      bool micbias2_enabled)
 {
-	struct snd_soc_component *component = priv->component;
 	u32 coarse, fine, reg_val, reg_addr;
-	int *vrefs, i;
+	const u32 *vrefs;
+	int ret, i;
 
-	if (!micbias2_enabled) { /* use internal 100uA Current source */
-		/* Enable internal 2.2k Internal Rbias Resistor */
-		snd_soc_component_update_bits(component, CDC_A_MICB_1_INT_RBIAS,
-				    MICB_1_INT_TX2_INT_RBIAS_EN_MASK,
-				    MICB_1_INT_TX2_INT_RBIAS_EN_ENABLE);
-		/* Remove pull down on MIC BIAS2 */
-		snd_soc_component_update_bits(component, CDC_A_MICB_2_EN,
-				   CDC_A_MICB_2_PULL_DOWN_EN_MASK,
-				   0);
-		/* enable 100uA internal current source */
-		snd_soc_component_update_bits(component, CDC_A_MBHC_FSM_CTL,
-				    CDC_A_MBHC_FSM_CTL_BTN_ISRC_CTRL_MASK,
-				    CDC_A_MBHC_FSM_CTL_BTN_ISRC_CTRL_I_100UA);
-	}
-	snd_soc_component_update_bits(component, CDC_A_MBHC_FSM_CTL,
-			CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN_MASK,
-			CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN);
-
-	if (micbias2_enabled)
-		vrefs = &priv->vref_btn_micb[0];
-	else
-		vrefs = &priv->vref_btn_cs[0];
-
-	/* program vref ranges for all the buttons */
-	reg_addr = CDC_A_MBHC_BTN0_ZDET_CTL_0;
-	for (i = 0; i <  MBHC_MAX_BUTTONS; i++) {
-		/* split mv in to coarse parts of 100mv & fine parts of 12mv */
-		coarse = (vrefs[i] / 100);
-		fine = ((vrefs[i] % 100) / 12);
-		reg_val = (coarse << CDC_A_MBHC_BTN_VREF_COARSE_SHIFT) |
-			 (fine << CDC_A_MBHC_BTN_VREF_FINE_SHIFT);
-		snd_soc_component_update_bits(component, reg_addr,
-			       CDC_A_MBHC_BTN_VREF_MASK,
-			       reg_val);
-		reg_addr++;
+	if (!micbias2_enabled) {
+		ret = regmap_update_bits(priv->regmap, CDC_A_MICB_1_INT_RBIAS,
+					MICB_1_INT_TX2_INT_RBIAS_EN_MASK,
+					MICB_1_INT_TX2_INT_RBIAS_EN_ENABLE);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(priv->regmap, CDC_A_MICB_2_EN,
+					CDC_A_MICB_2_PULL_DOWN_EN_MASK, 0);
+		if (ret)
+			return ret;
 	}
 
-	return 0;
+	/* CAF selects either MICBIAS or the 100uA source, not both. */
+	ret = regmap_update_bits(priv->regmap, CDC_A_MBHC_FSM_CTL,
+				CDC_A_MBHC_FSM_CTL_BTN_ISRC_CTRL_MASK,
+				micbias2_enabled ? 0 :
+				CDC_A_MBHC_FSM_CTL_BTN_ISRC_CTRL_I_100UA);
+	if (ret)
+		return ret;
+
+	vrefs = micbias2_enabled ? priv->vref_btn_micb : priv->vref_btn_cs;
+	if (priv->mbhc_btn_enabled) {
+		reg_addr = CDC_A_MBHC_BTN0_ZDET_CTL_0;
+		for (i = 0; i < MBHC_MAX_BUTTONS; i++, reg_addr++) {
+			coarse = vrefs[i] / 100;
+			fine = (vrefs[i] % 100) / 12;
+			reg_val = (coarse << CDC_A_MBHC_BTN_VREF_COARSE_SHIFT) |
+				  (fine << CDC_A_MBHC_BTN_VREF_FINE_SHIFT);
+			ret = regmap_update_bits(priv->regmap, reg_addr,
+						CDC_A_MBHC_BTN_VREF_MASK, reg_val);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return regmap_update_bits(priv->regmap, CDC_A_MBHC_FSM_CTL,
+				 CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN_MASK,
+				 CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN);
 }
 
-static void pm8916_wcd_setup_mbhc(struct pm8916_wcd_analog_priv *wcd)
+static int pm8916_wcd_setup_mbhc(struct pm8916_wcd_analog_priv *wcd)
 {
-	struct snd_soc_component *component = wcd->component;
-	bool micbias_enabled = false;
-	u32 plug_type = 0;
-	u32 int_en_mask;
+	u32 plug_type = 0, val;
+	u32 pullup = CDC_A_MBHC_DET_CTL_HS_L_DET_PULL_UP_CTRL_I_3P0;
+	int ret;
 
-	snd_soc_component_write(component, CDC_A_MBHC_DET_CTL_1,
-		      CDC_A_MBHC_DET_CTL_L_DET_EN |
-		      CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_INSERTION |
-		      CDC_A_MBHC_DET_CTL_MIC_CLAMP_CTL_AUTO |
-		      CDC_A_MBHC_DET_CTL_MBHC_BIAS_EN);
-
+	/* OPLUS legacy detection disables the HPHL pull-up current source. */
+	if (wcd->pm660l)
+		pullup = 0;
 	if (wcd->hphl_jack_type_normally_open)
 		plug_type |= CDC_A_HPHL_PLUG_TYPE_NO;
-
 	if (wcd->gnd_jack_type_normally_open)
 		plug_type |= CDC_A_GND_PLUG_TYPE_NO;
 
-	snd_soc_component_write(component, CDC_A_MBHC_DET_CTL_2,
-		      CDC_A_MBHC_DET_CTL_HS_L_DET_PULL_UP_CTRL_I_3P0 |
-		      CDC_A_MBHC_DET_CTL_HS_L_DET_COMPA_CTRL_V0P9_VDD |
-		      plug_type |
-		      CDC_A_MBHC_DET_CTL_HPHL_100K_TO_GND_EN);
+	ret = regmap_write(wcd->regmap, CDC_A_MBHC_DET_CTL_2,
+			   pullup |
+			   CDC_A_MBHC_DET_CTL_HS_L_DET_COMPA_CTRL_V0P9_VDD |
+			   plug_type | CDC_A_MBHC_DET_CTL_HPHL_100K_TO_GND_EN);
+	if (ret)
+		return ret;
+	ret = regmap_write(wcd->regmap, CDC_A_MBHC_DBNC_TIMER,
+			   CDC_A_MBHC_DBNC_TIMER_INSREM_DBNC_T_256_MS |
+			   CDC_A_MBHC_DBNC_TIMER_BTN_DBNC_T_16MS);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(wcd->regmap, CDC_D_CDC_DIG_CLK_CTL,
+				DIG_CLK_CTL_D_MBHC_CLK_EN_MASK,
+				DIG_CLK_CTL_D_MBHC_CLK_EN);
+	if (ret)
+		return ret;
+	if (wcd->pm660l) {
+		/* OPLUS legacy calibration sets v_hs_max to 1700 mV (1400 + 3 * 100). */
+		ret = regmap_update_bits(wcd->regmap, CDC_A_MBHC_BTN3_CTL,
+					GENMASK(1, 0), 3);
+		if (ret)
+			return ret;
+	}
+	ret = regmap_read(wcd->regmap, CDC_A_MICB_2_EN, &val);
+	if (ret)
+		return ret;
+	ret = pm8916_mbhc_configure_bias(wcd, val & CDC_A_MICB_2_EN_ENABLE);
+	if (ret)
+		return ret;
 
-
-	snd_soc_component_write(component, CDC_A_MBHC_DBNC_TIMER,
-		      CDC_A_MBHC_DBNC_TIMER_INSREM_DBNC_T_256_MS |
-		      CDC_A_MBHC_DBNC_TIMER_BTN_DBNC_T_16MS);
-
-	/* enable MBHC clock */
-	snd_soc_component_update_bits(component, CDC_D_CDC_DIG_CLK_CTL,
-			    DIG_CLK_CTL_D_MBHC_CLK_EN_MASK,
-			    DIG_CLK_CTL_D_MBHC_CLK_EN);
-
-	if (snd_soc_component_read(component, CDC_A_MICB_2_EN) & CDC_A_MICB_2_EN_ENABLE)
-		micbias_enabled = true;
-
-	pm8916_mbhc_configure_bias(wcd, micbias_enabled);
-
-	int_en_mask = MBHC_SWITCH_INT;
-	if (wcd->mbhc_btn_enabled)
-		int_en_mask |= MBHC_BUTTON_PRESS_DET | MBHC_BUTTON_RELEASE_DET;
-
-	snd_soc_component_update_bits(component, CDC_D_INT_EN_CLR, int_en_mask, 0);
-	snd_soc_component_update_bits(component, CDC_D_INT_EN_SET, int_en_mask, int_en_mask);
-	wcd->mbhc_btn0_released = false;
-	wcd->detect_accessory_type = true;
+	return regmap_write(wcd->regmap, CDC_A_MBHC_DET_CTL_1,
+			    CDC_A_MBHC_DET_CTL_L_DET_EN |
+			    CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_INSERTION |
+			    CDC_A_MBHC_DET_CTL_MIC_CLAMP_CTL_AUTO |
+			    CDC_A_MBHC_DET_CTL_MBHC_BIAS_EN);
 }
+
+static int pm8916_wcd_stop_mbhc(struct pm8916_wcd_analog_priv *wcd)
+{
+	int ret, err;
+
+	ret = regmap_write(wcd->regmap, CDC_D_INT_EN_CLR,
+			   MBHC_SWITCH_INT | MBHC_BUTTON_PRESS_DET |
+			   MBHC_BUTTON_RELEASE_DET);
+	err = regmap_update_bits(wcd->regmap, CDC_A_MBHC_FSM_CTL,
+				 CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN_MASK |
+				 CDC_A_MBHC_FSM_CTL_BTN_ISRC_CTRL_MASK, 0);
+	if (!ret)
+		ret = err;
+	err = regmap_write(wcd->regmap, CDC_A_MBHC_DET_CTL_1, 0);
+	if (!ret)
+		ret = err;
+	err = regmap_update_bits(wcd->regmap, CDC_D_CDC_DIG_CLK_CTL,
+				DIG_CLK_CTL_D_MBHC_CLK_EN_MASK, 0);
+	return ret ?: err;
+}
+
 
 static int pm8916_wcd_analog_enable_micbias_int2(struct
 						  snd_soc_dapm_widget
@@ -542,22 +650,146 @@ static int pm8916_wcd_analog_enable_micbias_int2(struct
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
+	int ret;
 
-	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		snd_soc_component_update_bits(component, CDC_A_MICB_2_EN,
-					      CDC_A_MICB_2_PULL_DOWN_EN_MASK, 0);
-		break;
-	case SND_SOC_DAPM_POST_PMU:
-		pm8916_mbhc_configure_bias(wcd, true);
-		break;
-	case SND_SOC_DAPM_POST_PMD:
-		pm8916_mbhc_configure_bias(wcd, false);
-		break;
-	}
+	mutex_lock(&wcd->mbhc_lock);
+	ret = regmap_update_bits(wcd->regmap, CDC_A_MICB_2_EN,
+				CDC_A_MICB_2_PULL_DOWN_EN_MASK, 0);
+	mutex_unlock(&wcd->mbhc_lock);
+	if (ret)
+		return ret;
 
 	return pm8916_wcd_analog_enable_micbias_int(w, kcontrol, event);
 }
+
+static int pm660l_disable_supplies(struct pm8916_wcd_analog_priv *priv,
+				  unsigned int first, unsigned int end)
+{
+	int ret = 0, err;
+
+	while (end-- > first) {
+		struct pm660l_supply_state *s = &priv->pm660l_supplies[end];
+
+		if (!s->regulator)
+			continue;
+		if (s->enabled) {
+			err = regulator_disable(s->regulator);
+			if (err) {
+				dev_err(priv->dev, "Failed to disable %s: %d\n",
+					pm660l_supply_config[end].name, err);
+				/* Do not remove power from a still-enabled child. */
+				return ret ?: err;
+			}
+			s->enabled = false;
+		}
+		if (s->load_set) {
+			err = regulator_set_load(s->regulator, 0);
+			if (err < 0) {
+				dev_err(priv->dev, "Failed to release %s load: %d\n",
+					pm660l_supply_config[end].name, err);
+				if (!ret)
+					ret = err;
+			} else {
+				s->load_set = false;
+			}
+		}
+		if (s->voltage_set) {
+			err = regulator_set_voltage(s->regulator, 0,
+					pm660l_supply_config[end].max_uv);
+			if (err) {
+				dev_err(priv->dev, "Failed to release %s voltage: %d\n",
+					pm660l_supply_config[end].name, err);
+				if (!ret)
+					ret = err;
+			} else {
+				s->voltage_set = false;
+			}
+		}
+	}
+
+	return ret;
+}
+
+static int pm660l_enable_supplies(struct pm8916_wcd_analog_priv *priv,
+				 unsigned int first, unsigned int end)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = first; i < end; i++) {
+		const struct pm660l_supply_config *cfg = &pm660l_supply_config[i];
+		struct pm660l_supply_state *s = &priv->pm660l_supplies[i];
+
+		if (s->enabled)
+			continue;
+		ret = regulator_set_voltage(s->regulator, cfg->min_uv, cfg->max_uv);
+		if (ret)
+			goto unwind;
+		s->voltage_set = true;
+		ret = regulator_set_load(s->regulator, cfg->load_ua);
+		if (ret < 0)
+			goto unwind;
+		s->load_set = true;
+		ret = regulator_enable(s->regulator);
+		if (ret)
+			goto unwind;
+		s->enabled = true;
+	}
+
+	return 0;
+
+unwind:
+	dev_err(priv->dev, "Failed to enable %s: %d\n",
+		pm660l_supply_config[i].name, ret);
+	pm660l_disable_supplies(priv, first, i + 1);
+	return ret;
+}
+
+static void pm660l_release_supplies(void *data)
+{
+	struct pm8916_wcd_analog_priv *priv = data;
+
+	pm660l_disable_supplies(priv, 0, PM660L_NUM_SUPPLIES);
+}
+
+static int pm660l_micbias_power(struct pm8916_wcd_analog_priv *priv,
+			       bool mbhc, bool enable)
+{
+	bool *owner = mbhc ? &priv->micbias_mbhc : &priv->micbias_dapm;
+	int ret = 0;
+
+	mutex_lock(&priv->supply_lock);
+	if (enable) {
+		ret = pm660l_enable_supplies(priv, PM660L_VDD_L1, PM660L_NUM_SUPPLIES);
+		if (!ret)
+			*owner = true;
+	} else {
+		*owner = false;
+		if (!priv->micbias_mbhc && !priv->micbias_dapm)
+			ret = pm660l_disable_supplies(priv, PM660L_VDD_L1,
+						     PM660L_NUM_SUPPLIES);
+	}
+	mutex_unlock(&priv->supply_lock);
+	return ret;
+}
+
+static int pm660l_enable_micbias_supply(struct snd_soc_dapm_widget *w,
+				      struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct pm8916_wcd_analog_priv *priv = snd_soc_component_get_drvdata(component);
+
+	/* A single event guarantees L1 -> L10 -> L7 and the reverse on shutdown. */
+	return pm660l_micbias_power(priv, false, event == SND_SOC_DAPM_PRE_PMU);
+}
+
+static const struct snd_soc_dapm_widget pm660l_micbias_supply =
+	SND_SOC_DAPM_SUPPLY_S("vdd-micbias", -1, SND_SOC_NOPM, 0, 0,
+			      pm660l_enable_micbias_supply,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD);
+
+static const struct snd_soc_dapm_widget pm8916_micbias_supply =
+	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-micbias", 0, 0);
 
 static int pm8916_wcd_analog_enable_adc(struct snd_soc_dapm_widget *w,
 					 struct snd_kcontrol *kcontrol,
@@ -838,57 +1070,105 @@ static const struct wcd_reg_seq pm8953_data = {
 	.seq_size = ARRAY_SIZE(wcd_reg_defaults_pm8953),
 };
 
+/* PM660L shares these register relatives; this is not full CAF parity. */
+static const struct wcd_reg_seq pm660l_data = {
+	.seq = wcd_reg_defaults_pm8953,
+	.seq_size = ARRAY_SIZE(wcd_reg_defaults_pm8953),
+	.pm660l = true,
+};
+
+static int pm8916_mbhc_detach(struct pm8916_wcd_analog_priv *wcd);
+
 static int pm8916_wcd_analog_probe(struct snd_soc_component *component)
 {
 	struct pm8916_wcd_analog_priv *priv = dev_get_drvdata(component->dev);
-	const struct wcd_reg_seq *wcd_reg_init_data;
-	int err, reg;
+	const struct wcd_reg_seq *init = of_device_get_match_data(component->dev);
+	unsigned int val;
+	int ret, reg;
 
-	err = regulator_bulk_enable(ARRAY_SIZE(priv->supplies), priv->supplies);
-	if (err != 0) {
-		dev_err(component->dev, "failed to enable regulators (%d)\n", err);
-		return err;
-	}
+	if (priv->pm660l)
+		ret = pm660l_enable_supplies(priv, 0, PM660L_VDD_L1);
+	else
+		ret = regulator_bulk_enable(ARRAY_SIZE(priv->supplies), priv->supplies);
+	if (ret)
+		return ret;
 
-	snd_soc_component_init_regmap(component,
-				  dev_get_regmap(component->dev->parent, NULL));
+	snd_soc_component_init_regmap(component, priv->regmap);
 	snd_soc_component_set_drvdata(component, priv);
-	priv->pmic_rev = snd_soc_component_read(component, CDC_D_REVISION1);
-	priv->codec_version = snd_soc_component_read(component, CDC_D_PERPH_SUBTYPE);
+	ret = pm8916_wcd_stop_mbhc(priv);
+	if (ret)
+		goto disable_supplies;
+	ret = regmap_read(priv->regmap, CDC_D_REVISION1, &val);
+	if (ret)
+		goto disable_supplies;
+	priv->pmic_rev = val;
+	ret = regmap_read(priv->regmap, CDC_D_PERPH_SUBTYPE, &val);
+	if (ret)
+		goto disable_supplies;
+	priv->codec_version = val;
 
 	dev_info(component->dev, "PMIC REV: %d\t CODEC Version: %d\n",
 		 priv->pmic_rev, priv->codec_version);
+	ret = regmap_write(priv->regmap, CDC_D_PERPH_RESET_CTL4, 0x01);
+	if (ret)
+		goto disable_supplies;
+	ret = regmap_write(priv->regmap, CDC_A_PERPH_RESET_CTL4, 0x01);
+	if (ret)
+		goto disable_supplies;
+	for (reg = 0; reg < init->seq_size; reg++) {
+		ret = regmap_write(priv->regmap, init->seq[reg].reg, init->seq[reg].def);
+		if (ret)
+			goto disable_supplies;
+	}
+	ret = regmap_update_bits(priv->regmap, CDC_D_CDC_RST_CTL,
+				RST_CTL_DIG_SW_RST_N_MASK,
+				RST_CTL_DIG_SW_RST_N_REMOVE_RESET);
+	if (ret)
+		goto disable_supplies;
+	ret = snd_soc_dapm_new_controls(snd_soc_component_to_dapm(component),
+			priv->pm660l ? &pm660l_micbias_supply : &pm8916_micbias_supply, 1);
+	if (ret)
+		goto reset;
 
-	snd_soc_component_write(component, CDC_D_PERPH_RESET_CTL4, 0x01);
-	snd_soc_component_write(component, CDC_A_PERPH_RESET_CTL4, 0x01);
-
-	wcd_reg_init_data = of_device_get_match_data(component->dev);
-
-	for (reg = 0; reg < wcd_reg_init_data->seq_size; reg++)
-		snd_soc_component_write(component, wcd_reg_init_data->seq[reg].reg,
-					wcd_reg_init_data->seq[reg].def);
-
+	/* IRQs remain disabled until set_jack publishes both pointers. */
+	mutex_lock(&priv->jack_lock);
 	priv->component = component;
-
-	snd_soc_component_update_bits(component, CDC_D_CDC_RST_CTL,
-			    RST_CTL_DIG_SW_RST_N_MASK,
-			    RST_CTL_DIG_SW_RST_N_REMOVE_RESET);
-
-	pm8916_wcd_setup_mbhc(priv);
-
+	mutex_unlock(&priv->jack_lock);
 	return 0;
+
+reset:
+	regmap_update_bits(priv->regmap, CDC_D_CDC_RST_CTL, RST_CTL_DIG_SW_RST_N_MASK, 0);
+disable_supplies:
+	if (priv->pm660l)
+		pm660l_disable_supplies(priv, 0, PM660L_NUM_SUPPLIES);
+	else
+		regulator_bulk_disable(ARRAY_SIZE(priv->supplies), priv->supplies);
+	snd_soc_component_exit_regmap(component);
+	return ret;
 }
 
 static void pm8916_wcd_analog_remove(struct snd_soc_component *component)
 {
 	struct pm8916_wcd_analog_priv *priv = dev_get_drvdata(component->dev);
+	int ret;
 
-	snd_soc_component_update_bits(component, CDC_D_CDC_RST_CTL,
-			    RST_CTL_DIG_SW_RST_N_MASK, 0);
-
-	regulator_bulk_disable(ARRAY_SIZE(priv->supplies),
-				      priv->supplies);
+	mutex_lock(&priv->jack_lock);
+	ret = pm8916_mbhc_detach(priv);
+	priv->component = NULL;
+	mutex_unlock(&priv->jack_lock);
+	if (ret)
+		dev_err(component->dev, "Failed to stop MBHC: %d\n", ret);
+	ret = regmap_update_bits(priv->regmap, CDC_D_CDC_RST_CTL,
+				RST_CTL_DIG_SW_RST_N_MASK, 0);
+	if (ret)
+		dev_err(component->dev, "Failed to reset codec: %d\n", ret);
+	if (priv->pm660l)
+		pm660l_disable_supplies(priv, 0, PM660L_NUM_SUPPLIES);
+	else
+		regulator_bulk_disable(ARRAY_SIZE(priv->supplies), priv->supplies);
+	snd_soc_component_exit_regmap(component);
 }
+
 
 static const struct snd_soc_dapm_route pm8916_wcd_analog_audio_map[] = {
 
@@ -1031,7 +1311,6 @@ static const struct snd_soc_dapm_widget pm8916_wcd_analog_dapm_widgets[] = {
 			   pm8916_wcd_analog_enable_spk_pa,
 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
 			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-micbias", 0, 0),
 	SND_SOC_DAPM_SUPPLY("CP", CDC_A_NCP_EN, 0, 0, NULL, 0),
 
 	SND_SOC_DAPM_SUPPLY("DAC_REF", CDC_A_RX_COM_BIAS_DAC, 0, 0, NULL, 0),
@@ -1039,11 +1318,12 @@ static const struct snd_soc_dapm_widget pm8916_wcd_analog_dapm_widgets[] = {
 
 	/* TX */
 	SND_SOC_DAPM_SUPPLY("MIC_BIAS1", CDC_A_MICB_1_EN, 7, 0,
-			    pm8916_wcd_analog_enable_micbias1,
-			    SND_SOC_DAPM_POST_PMU),
+				    pm8916_wcd_analog_enable_micbias1,
+				    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+				    SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_SUPPLY("MIC_BIAS2", CDC_A_MICB_2_EN, 7, 0,
-			    pm8916_wcd_analog_enable_micbias2,
-			    SND_SOC_DAPM_POST_PMU),
+				    pm8916_wcd_analog_enable_micbias2,
+				    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_SUPPLY("MIC BIAS External1", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_SUPPLY("MIC BIAS External2", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -1053,8 +1333,7 @@ static const struct snd_soc_dapm_widget pm8916_wcd_analog_dapm_widgets[] = {
 			    SND_SOC_DAPM_PRE_PMU),
 	SND_SOC_DAPM_SUPPLY("MIC BIAS Internal2", CDC_A_MICB_1_INT_RBIAS, 4, 0,
 			    pm8916_wcd_analog_enable_micbias_int2,
-			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
-			    SND_SOC_DAPM_POST_PMD),
+			    SND_SOC_DAPM_PRE_PMU),
 	SND_SOC_DAPM_SUPPLY("MIC BIAS Internal3", CDC_A_MICB_1_INT_RBIAS, 1, 0,
 			    pm8916_wcd_analog_enable_micbias_int,
 			    SND_SOC_DAPM_PRE_PMU),
@@ -1103,121 +1382,276 @@ static const struct snd_soc_dapm_widget pm8916_wcd_analog_dapm_widgets[] = {
 	SND_SOC_DAPM_SUPPLY("A_MCLK2", CDC_D_CDC_TOP_CLK_CTL, 3, 0, NULL, 0),
 };
 
+static unsigned int pm8916_mbhc_button(unsigned int result)
+{
+	switch (result & CDC_A_MBHC_RESULT_1_BTN_RESULT_MASK) {
+	case 0xf:
+		return SND_JACK_BTN_4;
+	case 0x7:
+		return SND_JACK_BTN_3;
+	case 0x3:
+		return SND_JACK_BTN_2;
+	case 0x1:
+		return SND_JACK_BTN_1;
+	case 0:
+		return SND_JACK_BTN_0;
+	default:
+		return 0;
+	}
+}
+
+static void pm8916_mbhc_work(struct work_struct *work)
+{
+	struct pm8916_wcd_analog_priv *wcd =
+		container_of(to_delayed_work(work), struct pm8916_wcd_analog_priv, mbhc_work);
+	unsigned long pending, delay = 0;
+	unsigned int val, button, status;
+	bool inserted, report = false;
+	int ret = 0;
+
+	mutex_lock(&wcd->mbhc_lock);
+	if (!wcd->mbhc_running)
+		goto out;
+
+	/* Keep pending IRQs intact until the initial insertion debounce expires. */
+	if (wcd->initial_detection && time_before(jiffies, wcd->detect_deadline)) {
+		delay = wcd->detect_deadline - jiffies;
+		goto out;
+	}
+	pending = wcd->irq_pending;
+	wcd->irq_pending = 0;
+	if (wcd->pm660l || wcd->initial_detection) {
+		ret = regmap_read(wcd->regmap, CDC_A_MBHC_RESULT_2, &val);
+		if (ret)
+			goto out;
+		inserted = !(val & CDC_A_MBHC_RESULT_2_SWITCH_REMOVE);
+	} else if (pending & BIT(MBHC_SWITCH)) {
+		/* Preserve the older codecs' mechanical interrupt interpretation. */
+		ret = regmap_read(wcd->regmap, CDC_A_MBHC_DET_CTL_1, &val);
+		if (ret)
+			goto out;
+		inserted = val & CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_MASK;
+	} else {
+		inserted = wcd->inserted;
+	}
+	if (wcd->initial_detection || inserted != wcd->inserted) {
+		ret = regmap_update_bits(wcd->regmap, CDC_A_MBHC_DET_CTL_1,
+					CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_MASK,
+					inserted ? 0 :
+					CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_INSERTION);
+		if (ret)
+			goto out;
+		if (inserted) {
+			if (wcd->pm660l) {
+				ret = pm660l_micbias_power(wcd, true, true);
+				if (ret)
+					goto out;
+				ret = regmap_update_bits(wcd->regmap, CDC_A_MICB_1_EN,
+							MICB_1_EN_OPA_STG2_TAIL_CURR_MASK,
+							MICB_1_EN_OPA_STG2_TAIL_CURR_1_60UA);
+				if (ret)
+					goto out;
+				ret = regmap_update_bits(wcd->regmap, CDC_A_MICB_1_VAL,
+							MICB_1_VAL_MICB_OUT_VAL_MASK,
+							MICB_VOLTAGE_REGVAL(wcd->micbias_mv));
+				if (ret)
+					goto out;
+				/* Re-arm BTN0 detection for a plug already present at attach. */
+				ret = regmap_update_bits(wcd->regmap, CDC_A_MBHC_FSM_CTL,
+							CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN_MASK, 0);
+				if (ret)
+					goto out;
+			}
+			ret = regmap_read(wcd->regmap, CDC_A_MICB_2_EN, &val);
+			if (ret)
+				goto out;
+			ret = pm8916_mbhc_configure_bias(wcd, val & CDC_A_MICB_2_EN_ENABLE);
+			if (ret)
+				goto out;
+			wcd->jack_status = SND_JACK_MECHANICAL;
+			report = true;
+			wcd->detect_deadline = jiffies + msecs_to_jiffies(50);
+		} else {
+			wcd->jack_status = 0;
+			wcd->detect_accessory_type = true;
+			wcd->mbhc_btn0_pressed = false;
+			wcd->mbhc_btn0_released = false;
+			report = true;
+			if (wcd->pm660l)
+				ret = pm660l_micbias_power(wcd, true, false);
+		}
+		wcd->initial_detection = false;
+		wcd->inserted = inserted;
+	}
+
+	if (wcd->inserted && wcd->detect_accessory_type) {
+		if (time_before(jiffies, wcd->detect_deadline)) {
+			delay = wcd->detect_deadline - jiffies;
+		} else {
+			/* CAF legacy: a persistent BTN0 short is a three-pole plug. */
+			if (wcd->mbhc_btn0_released ||
+			    (wcd->pm660l && !wcd->mbhc_btn0_pressed))
+				wcd->jack_status = SND_JACK_HEADSET;
+			else
+				wcd->jack_status = SND_JACK_HEADPHONE;
+			wcd->jack_status |= SND_JACK_MECHANICAL;
+			wcd->detect_accessory_type = false;
+			/* Detection-time BTN0 is a plug classification sample, not a key. */
+			kfifo_reset(&wcd->buttons);
+			report = true;
+		}
+	} else if (wcd->inserted && (wcd->jack_status & SND_JACK_MICROPHONE)) {
+		if (kfifo_get(&wcd->buttons, &button)) {
+			wcd->jack_status = (wcd->jack_status & ~btn_mask) | button;
+			report = true;
+		}
+	} else {
+		kfifo_reset(&wcd->buttons);
+	}
+out:
+	status = wcd->jack_status;
+	mutex_unlock(&wcd->mbhc_lock);
+	if (ret)
+		dev_err_ratelimited(wcd->dev, "MBHC detection failed: %d\n", ret);
+	/* Reporting can run DAPM and re-enter the microphone bias callbacks. */
+	if (report)
+		snd_soc_jack_report(wcd->jack, status, hs_jack_mask | btn_mask);
+	mutex_lock(&wcd->mbhc_lock);
+	/* A new IRQ during reporting must win over an older debounce deadline. */
+	if (wcd->mbhc_running) {
+		if ((!wcd->initial_detection && wcd->irq_pending) ||
+		    (!wcd->detect_accessory_type &&
+					!kfifo_is_empty(&wcd->buttons)))
+			mod_delayed_work(system_wq, &wcd->mbhc_work, 0);
+		else if (delay)
+			mod_delayed_work(system_wq, &wcd->mbhc_work, delay);
+	}
+	mutex_unlock(&wcd->mbhc_lock);
+}
+
+static irqreturn_t pm8916_mbhc_irq_handler(int irq, void *arg)
+{
+	struct pm8916_wcd_analog_priv *wcd = arg;
+	unsigned int val, button;
+	int i, ret = 0;
+
+	/* Sample transient button results, but never dereference component or jack. */
+	mutex_lock(&wcd->mbhc_lock);
+	if (!wcd->mbhc_running)
+		goto out;
+	for (i = 0; i < MBHC_NUM_IRQS; i++) {
+		if (wcd->irqs[i] != irq)
+			continue;
+		if (i != MBHC_SWITCH) {
+			/* Release needs no transient ADC result: always clear a held key. */
+			button = 0;
+			if (i == MBHC_PRESS) {
+				ret = regmap_read(wcd->regmap, CDC_A_MBHC_RESULT_1, &val);
+				if (ret)
+					goto out;
+				button = pm8916_mbhc_button(val);
+			}
+			if (wcd->detect_accessory_type && button == SND_JACK_BTN_0) {
+				if (i == MBHC_PRESS)
+					wcd->mbhc_btn0_pressed = true;
+				else if (wcd->mbhc_btn0_pressed)
+					wcd->mbhc_btn0_released = true;
+			} else {
+				/* Preserve non-BTN0 activity across accessory settle. */
+				if (kfifo_is_full(&wcd->buttons)) {
+					/* Overflow cannot leave a key logically held. */
+					kfifo_reset(&wcd->buttons);
+					button = 0;
+					dev_warn_ratelimited(wcd->dev, "MBHC button queue overflow\n");
+				}
+				kfifo_put(&wcd->buttons, button);
+			}
+		}
+		wcd->irq_pending |= BIT(i);
+		mod_delayed_work(system_wq, &wcd->mbhc_work, 0);
+		break;
+	}
+out:
+	mutex_unlock(&wcd->mbhc_lock);
+	if (ret)
+		dev_err_ratelimited(wcd->dev, "Failed to read MBHC button: %d\n", ret);
+	return IRQ_HANDLED;
+}
+
+/* jack_lock held. Drain all users before clearing either published pointer. */
+static int pm8916_mbhc_detach(struct pm8916_wcd_analog_priv *wcd)
+{
+	int i, ret = 0;
+
+	mutex_lock(&wcd->mbhc_lock);
+	WRITE_ONCE(wcd->mbhc_running, false);
+	mutex_unlock(&wcd->mbhc_lock);
+	if (wcd->irqs_enabled) {
+		for (i = 0; i < MBHC_NUM_IRQS; i++)
+			if (wcd->irqs[i] > 0)
+				disable_irq(wcd->irqs[i]);
+		wcd->irqs_enabled = false;
+	}
+	cancel_delayed_work_sync(&wcd->mbhc_work);
+	mutex_lock(&wcd->mbhc_lock);
+	if (wcd->component)
+		ret = pm8916_wcd_stop_mbhc(wcd);
+	mutex_unlock(&wcd->mbhc_lock);
+	if (wcd->pm660l) {
+		i = pm660l_micbias_power(wcd, true, false);
+		if (!ret)
+			ret = i;
+	}
+	if (wcd->jack)
+		snd_soc_jack_report(wcd->jack, 0, hs_jack_mask | btn_mask);
+	wcd->jack = NULL;
+	return ret;
+}
+
 static int pm8916_wcd_analog_set_jack(struct snd_soc_component *component,
-				      struct snd_soc_jack *jack,
-				      void *data)
+				    struct snd_soc_jack *jack, void *data)
 {
 	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
+	int ret, i;
 
-	wcd->jack = jack;
-
-	return 0;
-}
-
-static irqreturn_t mbhc_btn_release_irq_handler(int irq, void *arg)
-{
-	struct pm8916_wcd_analog_priv *priv = arg;
-
-	if (priv->detect_accessory_type) {
-		struct snd_soc_component *component = priv->component;
-		u32 val = snd_soc_component_read(component, CDC_A_MBHC_RESULT_1);
-
-		/* check if its BTN0 thats released */
-		if ((val != -1) && !(val & CDC_A_MBHC_RESULT_1_BTN_RESULT_MASK))
-			priv->mbhc_btn0_released = true;
-
-	} else {
-		snd_soc_jack_report(priv->jack, 0, btn_mask);
+	mutex_lock(&wcd->jack_lock);
+	ret = pm8916_mbhc_detach(wcd);
+	if (ret || !jack)
+		goto out;
+	if (wcd->component != component) {
+		ret = -ENODEV;
+		goto out;
 	}
-
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t mbhc_btn_press_irq_handler(int irq, void *arg)
-{
-	struct pm8916_wcd_analog_priv *priv = arg;
-	struct snd_soc_component *component = priv->component;
-	u32 btn_result;
-
-	btn_result = snd_soc_component_read(component, CDC_A_MBHC_RESULT_1) &
-				  CDC_A_MBHC_RESULT_1_BTN_RESULT_MASK;
-
-	switch (btn_result) {
-	case 0xf:
-		snd_soc_jack_report(priv->jack, SND_JACK_BTN_4, btn_mask);
-		break;
-	case 0x7:
-		snd_soc_jack_report(priv->jack, SND_JACK_BTN_3, btn_mask);
-		break;
-	case 0x3:
-		snd_soc_jack_report(priv->jack, SND_JACK_BTN_2, btn_mask);
-		break;
-	case 0x1:
-		snd_soc_jack_report(priv->jack, SND_JACK_BTN_1, btn_mask);
-		break;
-	case 0x0:
-		/* handle BTN_0 specially for type detection */
-		if (!priv->detect_accessory_type)
-			snd_soc_jack_report(priv->jack,
-					    SND_JACK_BTN_0, btn_mask);
-		break;
-	default:
-		dev_err(component->dev,
-			"Unexpected button press result (%x)", btn_result);
-		break;
+	mutex_lock(&wcd->mbhc_lock);
+	ret = pm8916_wcd_setup_mbhc(wcd);
+	if (!ret) {
+		wcd->jack = jack;
+		wcd->jack_status = 0;
+		wcd->irq_pending = 0;
+		INIT_KFIFO(wcd->buttons);
+		wcd->inserted = false;
+		wcd->initial_detection = true;
+		wcd->detect_accessory_type = true;
+		wcd->mbhc_btn0_pressed = false;
+		wcd->mbhc_btn0_released = false;
+		wcd->detect_deadline = jiffies + msecs_to_jiffies(256);
+		WRITE_ONCE(wcd->mbhc_running, true);
 	}
-
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t pm8916_mbhc_switch_irq_handler(int irq, void *arg)
-{
-	struct pm8916_wcd_analog_priv *priv = arg;
-	struct snd_soc_component *component = priv->component;
-	bool ins = false;
-
-	if (snd_soc_component_read(component, CDC_A_MBHC_DET_CTL_1) &
-				CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_MASK)
-		ins = true;
-
-	/* Set the detection type appropriately */
-	snd_soc_component_update_bits(component, CDC_A_MBHC_DET_CTL_1,
-			    CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_MASK,
-			    (!ins << CDC_A_MBHC_DET_CTL_MECH_DET_TYPE_SHIFT));
-
-
-	if (ins) { /* hs insertion */
-		bool micbias_enabled = false;
-
-		if (snd_soc_component_read(component, CDC_A_MICB_2_EN) &
-				CDC_A_MICB_2_EN_ENABLE)
-			micbias_enabled = true;
-
-		pm8916_mbhc_configure_bias(priv, micbias_enabled);
-
-		/*
-		 * if only a btn0 press event is receive just before
-		 * insert event then its a 3 pole headphone else if
-		 * both press and release event received then its
-		 * a headset.
-		 */
-		if (priv->mbhc_btn0_released)
-			snd_soc_jack_report(priv->jack,
-					    SND_JACK_HEADSET, hs_jack_mask);
-		else
-			snd_soc_jack_report(priv->jack,
-					    SND_JACK_HEADPHONE, hs_jack_mask);
-
-		priv->detect_accessory_type = false;
-
-	} else { /* removal */
-		snd_soc_jack_report(priv->jack, 0, hs_jack_mask);
-		priv->detect_accessory_type = true;
-		priv->mbhc_btn0_released = false;
+	mutex_unlock(&wcd->mbhc_lock);
+	if (ret) {
+		pm8916_wcd_stop_mbhc(wcd);
+		goto out;
 	}
-
-	return IRQ_HANDLED;
+	for (i = 0; i < MBHC_NUM_IRQS; i++)
+		if (wcd->irqs[i] > 0)
+			enable_irq(wcd->irqs[i]);
+	wcd->irqs_enabled = true;
+	mod_delayed_work(system_wq, &wcd->mbhc_work, msecs_to_jiffies(256));
+out:
+	mutex_unlock(&wcd->jack_lock);
+	return ret;
 }
+
 
 static struct snd_soc_dai_driver pm8916_wcd_analog_dai[] = {
 	[0] = {
@@ -1262,7 +1696,7 @@ static const struct snd_soc_component_driver pm8916_wcd_analog = {
 static int pm8916_wcd_analog_parse_dt(struct device *dev,
 				       struct pm8916_wcd_analog_priv *priv)
 {
-	int rval;
+	int rval, i;
 
 	if (of_property_read_bool(dev->of_node, "qcom,micbias1-ext-cap"))
 		priv->micbias1_cap_mode = MICB_1_EN_EXT_BYP_CAP;
@@ -1289,7 +1723,16 @@ static int pm8916_wcd_analog_parse_dt(struct device *dev,
 	else
 		priv->gnd_jack_type_normally_open = false;
 
+	if (priv->micbias_mv && (priv->micbias_mv < MICB_MIN_VAL ||
+		priv->micbias_mv > 3150 ||
+		(priv->micbias_mv - MICB_MIN_VAL) % MICB_STEP_SIZE))
+		return dev_err_probe(dev, -EINVAL, "Invalid microphone bias voltage\n");
+	if (priv->pm660l && priv->micbias_mv > 2800)
+		return dev_err_probe(dev, -EINVAL, "Insufficient L7 micbias headroom\n");
+
 	priv->mbhc_btn_enabled = true;
+
+
 	rval = of_property_read_u32_array(dev->of_node,
 					  "qcom,mbhc-vthreshold-low",
 					  &priv->vref_btn_cs[0],
@@ -1305,90 +1748,100 @@ static int pm8916_wcd_analog_parse_dt(struct device *dev,
 			priv->mbhc_btn_enabled = false;
 	}
 
-	if (!priv->mbhc_btn_enabled)
-		dev_err(dev,
-			"DT property missing, MBHC btn detection disabled\n");
-
+	if (!priv->mbhc_btn_enabled) {
+		if (priv->pm660l)
+			return dev_err_probe(dev, -EINVAL, "PM660L requires MBHC thresholds\n");
+		dev_warn(dev, "DT property missing, MBHC btn detection disabled\n");
+	} else {
+		for (i = 0; i < MBHC_MAX_BUTTONS; i++) {
+			if (priv->vref_btn_cs[i] > 798 || priv->vref_btn_micb[i] > 798 ||
+			    (i && (priv->vref_btn_cs[i] < priv->vref_btn_cs[i - 1] ||
+				   priv->vref_btn_micb[i] < priv->vref_btn_micb[i - 1])))
+				return dev_err_probe(dev, -EINVAL, "Invalid MBHC thresholds\n");
+		}
+	}
+	if (priv->pm660l && !priv->micbias_mv)
+		return dev_err_probe(dev, -EINVAL, "PM660L requires microphone bias voltage\n");
 
 	return 0;
 }
 
 static int pm8916_wcd_analog_spmi_probe(struct platform_device *pdev)
 {
+	static const char * const irq_names[] = {
+		[MBHC_SWITCH] = "mbhc_switch_int",
+		[MBHC_PRESS] = "mbhc_but_press_det",
+		[MBHC_RELEASE] = "mbhc_but_rel_det",
+	};
 	struct pm8916_wcd_analog_priv *priv;
+	const struct wcd_reg_seq *variant;
 	struct device *dev = &pdev->dev;
-	int ret, i, irq;
+	int ret, i;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+	variant = of_device_get_match_data(dev);
+	priv->pm660l = variant->pm660l;
+	priv->dev = dev;
+	priv->regmap = dev_get_regmap(dev->parent, NULL);
+	if (!priv->regmap)
+		return dev_err_probe(dev, -ENODEV, "Missing parent regmap\n");
+	mutex_init(&priv->jack_lock);
+	mutex_init(&priv->mbhc_lock);
+	mutex_init(&priv->supply_lock);
+	INIT_DELAYED_WORK(&priv->mbhc_work, pm8916_mbhc_work);
 
 	ret = pm8916_wcd_analog_parse_dt(dev, priv);
-	if (ret < 0)
+	if (ret)
 		return ret;
 
-	for (i = 0; i < ARRAY_SIZE(supply_names); i++)
-		priv->supplies[i].supply = supply_names[i];
+	if (priv->pm660l) {
+		for (i = 0; i < PM660L_NUM_SUPPLIES; i++) {
+			struct regulator *supply;
 
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(priv->supplies),
-				    priv->supplies);
-	if (ret) {
-		dev_err(dev, "Failed to get regulator supplies %d\n", ret);
-		return ret;
+			/* _optional rejects dummy regulators; every PM660L rail is required. */
+			supply = devm_regulator_get_optional(dev, pm660l_supply_config[i].name);
+			if (IS_ERR(supply))
+				return dev_err_probe(dev, PTR_ERR(supply), "Missing %s supply\n",
+						     pm660l_supply_config[i].name);
+			priv->pm660l_supplies[i].regulator = supply;
+		}
+		ret = devm_add_action_or_reset(dev, pm660l_release_supplies, priv);
+		if (ret)
+			return ret;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(supply_names); i++)
+			priv->supplies[i].supply = supply_names[i];
+		ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(priv->supplies), priv->supplies);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to get regulator supplies\n");
 	}
 
-	irq = platform_get_irq_byname(pdev, "mbhc_switch_int");
-	if (irq < 0)
-		return irq;
-
-	ret = devm_request_threaded_irq(dev, irq, NULL,
-			       pm8916_mbhc_switch_irq_handler,
-			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
-			       IRQF_ONESHOT,
-			       "mbhc switch irq", priv);
-	if (ret) {
-		dev_err(dev, "cannot request mbhc switch irq\n");
-		return ret;
-	}
-
-	if (priv->mbhc_btn_enabled) {
-		irq = platform_get_irq_byname(pdev, "mbhc_but_press_det");
-		if (irq < 0)
-			return irq;
-
-		ret = devm_request_threaded_irq(dev, irq, NULL,
-				       mbhc_btn_press_irq_handler,
-				       IRQF_TRIGGER_RISING |
-				       IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-				       "mbhc btn press irq", priv);
-		if (ret) {
-			dev_err(dev, "cannot request mbhc button press irq\n");
+	for (i = 0; i < MBHC_NUM_IRQS; i++) {
+		if (i != MBHC_SWITCH && !priv->mbhc_btn_enabled)
+			continue;
+		ret = platform_get_irq_byname(pdev, irq_names[i]);
+		if (ret < 0)
 			return ret;
-		}
-
-		irq = platform_get_irq_byname(pdev, "mbhc_but_rel_det");
-		if (irq < 0)
-			return irq;
-
-		ret = devm_request_threaded_irq(dev, irq, NULL,
-				       mbhc_btn_release_irq_handler,
-				       IRQF_TRIGGER_RISING |
-				       IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-				       "mbhc btn release irq", priv);
-		if (ret) {
-			dev_err(dev, "cannot request mbhc button release irq\n");
-			return ret;
-		}
+		priv->irqs[i] = ret;
+		ret = devm_request_threaded_irq(dev, priv->irqs[i], NULL,
+				pm8916_mbhc_irq_handler, IRQF_TRIGGER_RISING |
+				IRQF_TRIGGER_FALLING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				irq_names[i], priv);
+		if (ret)
+			return dev_err_probe(dev, ret, "Cannot request %s IRQ\n", irq_names[i]);
 	}
 
 	dev_set_drvdata(dev, priv);
-
 	return devm_snd_soc_register_component(dev, &pm8916_wcd_analog,
-				      pm8916_wcd_analog_dai,
-				      ARRAY_SIZE(pm8916_wcd_analog_dai));
+					      pm8916_wcd_analog_dai,
+					      ARRAY_SIZE(pm8916_wcd_analog_dai));
 }
 
+
 static const struct of_device_id pm8916_wcd_analog_spmi_match_table[] = {
+	{ .compatible = "qcom,pm660l-wcd-analog-codec", .data = &pm660l_data },
 	{ .compatible = "qcom,pm8916-wcd-analog-codec", .data = &pm8916_data },
 	{ .compatible = "qcom,pm8950-wcd-analog-codec", .data = &pm8950_data },
 	{ .compatible = "qcom,pm8953-wcd-analog-codec", .data = &pm8953_data },

@@ -31,6 +31,7 @@
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <sound/initval.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/tlv.h>
@@ -55,7 +56,6 @@
     } while (0)
 #endif
 
-static bool ftm_pdn_on = true;
 
 /* AK4376 Codec Private Data */
 struct ak4376_priv {
@@ -66,6 +66,8 @@ struct ak4376_priv {
     int fs1;
     int rclk;       // Master Clock
     int nBickFreq;  // 0:32fs, 1:48fs, 2:64fs
+    unsigned int serial_mask;
+    unsigned int serial_bits;
     int nPllMode;
     int nPllMCKI;  // 0:9.6MHz, 1:11.2896MHz, 2:12.288MHz, 3:19.2MHz
     int deviceID;  // 0x20:AK4376, 0x21:AK4376A, 0x22:AK4377A, 0x30:AK4377
@@ -138,34 +140,33 @@ static const struct reg_default ak4376_reg[] = {
         {0x2A, 0x07}, /*	0x2A    AK4376_2A_DAC_ADJUSTMENT_2        */
 };
 
-static unsigned int ak4376_reg_read(struct snd_soc_component* codec, unsigned int reg);
+static int ak4376_reg_read(struct snd_soc_component* codec, unsigned int reg);
+static int ak4376_serial_update(struct snd_soc_component* codec, unsigned int mask,
+                                unsigned int value);
 static bool ak4376_readable(struct device* dev, unsigned int reg);
 
 static int ak4376_update_register(struct snd_soc_component* codec) {
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
-    int i;
+    const struct reg_default *patch;
+    unsigned int count, i;
+    int ret;
 
     if (ak4376->deviceID == -1) return 0;
-
-    if (ak4376->deviceID == 0x22) {
-        for (i = 0; i < ARRAY_SIZE(ak4377a_patch); i++) {
-            snd_soc_component_write(codec, ak4377a_patch[i].reg, ak4377a_patch[i].def);
-        }
-    } else {
-        for (i = 0; i < ARRAY_SIZE(ak4376a_patch); i++) {
-            snd_soc_component_write(codec, ak4376a_patch[i].reg, ak4376a_patch[i].def);
-        }
+    patch = ak4376->deviceID == 0x22 ? ak4377a_patch : ak4376a_patch;
+    count = ak4376->deviceID == 0x22 ? ARRAY_SIZE(ak4377a_patch) : ARRAY_SIZE(ak4376a_patch);
+    for (i = 0; i < count; i++) {
+        ret = regmap_write(ak4376->regmap, patch[i].reg, patch[i].def);
+        if (ret) return ret;
     }
-
     return 0;
 }
 
 /* GPIO control for PDN */
 static int ak4376_pdn_control(struct snd_soc_component* codec, int pdn) {
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
-    int ret = 0;
+    int ret = 0, err;
 
-    pr_info("%s pdn=%d\n", __func__, pdn);
+    lockdep_assert_held(&ak4376->mutex);
 
     if ((ak4376->pdn1 == 0) && (pdn == 1)) {
         if (ak4376->ak4376_tvdd) {
@@ -186,29 +187,62 @@ static int ak4376_pdn_control(struct snd_soc_component* codec, int pdn) {
         if (ak4376->priv_pdn_en) {
             ret = gpiod_direction_output(ak4376->priv_pdn_en, 1);
             pr_info("%s: Turn on priv_pdn_en, ret=%d \n", __func__, ret);
+            if (ret < 0)
+                goto power_error;
         }
         ak4376->pdn1 = 1;
         ak4376->pdn2 = 1;
         udelay(800);
 
-        regcache_sync(ak4376->regmap);
-        ak4376_update_register(codec);
+        regcache_cache_only(ak4376->regmap, false);
+        ret = regcache_sync(ak4376->regmap);
+        if (ret < 0)
+            goto power_error;
+        ret = ak4376_update_register(codec);
+        if (ret < 0)
+            goto power_error;
+        /* The volatile serial format register is lost across PDN. */
+        if (ak4376->serial_mask) {
+            ret = regmap_update_bits(ak4376->regmap, AK4376_15_AUDIO_IF_FORMAT,
+                                     ak4376->serial_mask, ak4376->serial_bits);
+            if (ret < 0)
+                goto power_error;
+        }
 
     } else if ((ak4376->pdn1 == 1) && (pdn == 0)) {
         if (ak4376->priv_pdn_en) {
             ret = gpiod_direction_output(ak4376->priv_pdn_en, 0);
-            pr_info("%s: Turn off priv_pdn_en, ret=%d\n", __func__, ret);
+            if (ret < 0)
+                return ret;
         }
         ak4376->pdn1 = 0;
         ak4376->pdn2 = 0;
         udelay(1);
 
+        regcache_cache_only(ak4376->regmap, true);
         regcache_mark_dirty(ak4376->regmap);
-        if (ak4376->ak4376_avdd) regulator_disable(ak4376->ak4376_avdd);
-        if (ak4376->ak4376_tvdd) regulator_disable(ak4376->ak4376_tvdd);
+        if (ak4376->ak4376_avdd) {
+            err = regulator_disable(ak4376->ak4376_avdd);
+            if (!ret) ret = err;
+        }
+        if (ak4376->ak4376_tvdd) {
+            err = regulator_disable(ak4376->ak4376_tvdd);
+            if (!ret) ret = err;
+        }
     }
 
-    return 0;
+    return ret;
+
+power_error:
+    if (ak4376->priv_pdn_en)
+        gpiod_direction_output(ak4376->priv_pdn_en, 0);
+    ak4376->pdn1 = 0;
+    ak4376->pdn2 = 0;
+    regcache_cache_only(ak4376->regmap, true);
+    regcache_mark_dirty(ak4376->regmap);
+    if (ak4376->ak4376_avdd) regulator_disable(ak4376->ak4376_avdd);
+    if (ak4376->ak4376_tvdd) regulator_disable(ak4376->ak4376_tvdd);
+    return ret;
 }
 
 #ifdef CONFIG_DEBUG_FS_CODEC
@@ -256,8 +290,9 @@ static ssize_t reg_data_store(struct device* dev, struct device_attribute* attr,
                               size_t count) {
     char* ptr_data = (char*)buf;
     char* p;
-    int i, pt_count = 0;
+    int i, ret, pt_count = 0;
     u16 val[20];
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(ak4376_codec);
 
     while ((p = strsep(&ptr_data, ","))) {
         if (!*p) break;
@@ -269,12 +304,19 @@ static ssize_t reg_data_store(struct device* dev, struct device_attribute* attr,
         pt_count++;
     }
 
-    mutex_lock(&io_lock);
+    if (pt_count % 2)
+        return -EINVAL;
+    guard(mutex)(&io_lock);
+    guard(mutex)(&ak4376->mutex);
     for (i = 0; i < pt_count; i += 2) {
-        snd_soc_component_write(ak4376_codec, (unsigned int)val[i], (unsigned int)val[i + 1]);
+        if (val[i] == AK4376_15_AUDIO_IF_FORMAT)
+            ret = ak4376_serial_update(ak4376_codec, 0x1f, val[i + 1]);
+        else
+            ret = snd_soc_component_write(ak4376_codec, val[i], val[i + 1]);
+        if (ret < 0)
+            return ret;
         pr_debug("%s: write add=%d, val=%d.\n", __func__, val[i], val[i + 1]);
     }
-    mutex_unlock(&io_lock);
 
     return count;
 }
@@ -308,6 +350,9 @@ static const char* ak4376_bcko_select_texts[] = {"64fs", "32fs"};
 static const char* ak4376_dfthr_select_texts[] = {"Digital Filter", "Bypass"};
 static const char* ak4376_ngate_select_texts[] = {"On", "Off"};
 static const char* ak4376_ngatet_select_texts[] = {"Short", "Long"};
+
+static const struct soc_enum ak4376_bcko_enum =
+        SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(ak4376_bcko_select_texts), ak4376_bcko_select_texts);
 
 static const struct soc_enum ak4376_dac_enum[] = {
         SOC_ENUM_SINGLE(AK4376_0B_LCH_OUTPUT_VOLUME, 7, ARRAY_SIZE(ak4376_ovolcn_select_texts),
@@ -354,10 +399,49 @@ static const struct soc_enum ak4376_bitset_enum[] = {
         SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(pllmode_on_select), pllmode_on_select),
 };
 
+static int get_bcko(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
+    struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int value;
+
+    guard(mutex)(&ak4376->mutex);
+    if (ak4376->serial_mask & 0x08) {
+        value = ak4376->serial_bits;
+    } else if (ak4376->pdn1) {
+        value = ak4376_reg_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+        if (value < 0)
+            return value;
+    } else {
+        value = 0; /* BCKO reset default, before the first configuration. */
+    }
+    ucontrol->value.enumerated.item[0] = !!(value & 0x08);
+    return 0;
+}
+
+static int set_bcko(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
+    struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    unsigned int item = ucontrol->value.enumerated.item[0];
+    int old, ret;
+
+    if (item >= ARRAY_SIZE(ak4376_bcko_select_texts))
+        return -EINVAL;
+    guard(mutex)(&ak4376->mutex);
+    old = ak4376->serial_bits;
+    if (!(ak4376->serial_mask & 0x08) && ak4376->pdn1) {
+        old = ak4376_reg_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+        if (old < 0)
+            return old;
+    }
+    ret = ak4376_serial_update(codec, 0x08, item << 3);
+    return ret < 0 ? ret : !!((old ^ (item << 3)) & 0x08);
+}
+
 static int get_bickfs(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
     ucontrol->value.enumerated.item[0] = ak4376->nBickFreq;
@@ -367,40 +451,36 @@ static int get_bickfs(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* 
 
 static int ak4376_set_bickfs(struct snd_soc_component* codec) {
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    unsigned int width = ak4376->nBickFreq == 0 ? 1 : ak4376->nBickFreq == 1 ? 0 : 2;
 
-    akdbgprt("\t[AK4376] %s(%d) nBickFreq=%d\n", __FUNCTION__, __LINE__, ak4376->nBickFreq);
-
-    if (ak4376->nBickFreq == 0) {  // 32fs
-        snd_soc_component_update_bits(codec, AK4376_15_AUDIO_IF_FORMAT, 0x03,
-                            0x01);        // DL1-0=01(16bit, >=32fs)
-    } else if (ak4376->nBickFreq == 1) {  // 48fs
-        snd_soc_component_update_bits(codec, AK4376_15_AUDIO_IF_FORMAT, 0x03,
-                            0x00);  // DL1-0=00(24bit, >=48fs)
-    } else {                        // 64fs
-        snd_soc_component_update_bits(codec, AK4376_15_AUDIO_IF_FORMAT, 0x03,
-                            0x02);  // DL1-0=1x(32bit, >=64fs)
-    }
-
-    return 0;
+    return ak4376_serial_update(codec, 0x03, width);
 }
 
 static int set_bickfs(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
+    unsigned int old = ak4376->nBickFreq;
+    int ret;
+
+    if (ucontrol->value.enumerated.item[0] >= ARRAY_SIZE(bickfreq_on_select))
+        return -EINVAL;
     ak4376->nBickFreq = ucontrol->value.enumerated.item[0];
+    ret = ak4376_set_bickfs(codec);
+    if (ret < 0)
+        ak4376->nBickFreq = old;
 
-    ak4376_set_bickfs(codec);
-
-    return 0;
+    return ret;
 }
 
 static int get_pllmcki(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     ucontrol->value.enumerated.item[0] = ak4376->nPllMCKI;
 
     return 0;
@@ -410,6 +490,9 @@ static int set_pllmcki(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value*
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
+    if (ucontrol->value.enumerated.item[0] >= ARRAY_SIZE(pllmcki_on_select))
+        return -EINVAL;
     ak4376->nPllMCKI = ucontrol->value.enumerated.item[0];
 
     return 0;
@@ -419,6 +502,7 @@ static int get_lpmode(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* 
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     ucontrol->value.enumerated.item[0] = ak4376->lpmode;
 
     return 0;
@@ -426,19 +510,25 @@ static int get_lpmode(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* 
 
 static int ak4376_set_lpmode(struct snd_soc_component* codec) {
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
 
     if (ak4376->lpmode == 0) {  // High Performance Mode
-        snd_soc_component_update_bits(codec, AK4376_02_POWER_MANAGEMENT3, 0x10,
-                            0x00);  // LPMODE=0(High Performance Mode)
+        ret = snd_soc_component_update_bits(codec, AK4376_02_POWER_MANAGEMENT3, 0x10,
+                            0x00);
+        if (ret < 0) return ret;  // LPMODE=0(High Performance Mode)
         if (ak4376->fs1 <= 12000) {
-            snd_soc_component_update_bits(codec, AK4376_24_MODE_CONTROL, 0x40, 0x40);  // DSMLP=1
+            ret = snd_soc_component_update_bits(codec, AK4376_24_MODE_CONTROL, 0x40, 0x40);
+            if (ret < 0) return ret;  // DSMLP=1
         } else {
-            snd_soc_component_update_bits(codec, AK4376_24_MODE_CONTROL, 0x40, 0x00);  // DSMLP=0
+            ret = snd_soc_component_update_bits(codec, AK4376_24_MODE_CONTROL, 0x40, 0x00);
+            if (ret < 0) return ret;  // DSMLP=0
         }
     } else {  // Low Power Mode
-        snd_soc_component_update_bits(codec, AK4376_02_POWER_MANAGEMENT3, 0x10,
-                            0x10);                                       // LPMODE=1(Low Power Mode)
-        snd_soc_component_update_bits(codec, AK4376_24_MODE_CONTROL, 0x40, 0x40);  // DSMLP=1
+        ret = snd_soc_component_update_bits(codec, AK4376_02_POWER_MANAGEMENT3, 0x10,
+                            0x10);
+        if (ret < 0) return ret;                                       // LPMODE=1(Low Power Mode)
+        ret = snd_soc_component_update_bits(codec, AK4376_24_MODE_CONTROL, 0x40, 0x40);
+        if (ret < 0) return ret;  // DSMLP=1
     }
 
     return 0;
@@ -448,17 +538,25 @@ static int set_lpmode(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* 
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
+    unsigned int old = ak4376->lpmode;
+    int ret;
+
+    if (ucontrol->value.enumerated.item[0] >= ARRAY_SIZE(lpmode_on_select))
+        return -EINVAL;
     ak4376->lpmode = ucontrol->value.enumerated.item[0];
+    ret = ak4376_set_lpmode(codec);
+    if (ret < 0)
+        ak4376->lpmode = old;
 
-    ak4376_set_lpmode(codec);
-
-    return 0;
+    return ret;
 }
 
 static int get_xtalfreq(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     ucontrol->value.enumerated.item[0] = ak4376->xtalfreq;
 
     return 0;
@@ -468,6 +566,9 @@ static int set_xtalfreq(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
+    if (ucontrol->value.enumerated.item[0] >= ARRAY_SIZE(xtalfreq_on_select))
+        return -EINVAL;
     ak4376->xtalfreq = ucontrol->value.enumerated.item[0];
 
     return 0;
@@ -477,6 +578,7 @@ static int get_pdn(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* uco
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     pr_info("%s ak4376->pdn2=%d\n", __func__, ak4376->pdn2);
 
     ucontrol->value.enumerated.item[0] = ak4376->pdn2;
@@ -488,14 +590,17 @@ static int set_pdn(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* uco
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
-    ak4376->pdn2 = ucontrol->value.enumerated.item[0];
+    guard(mutex)(&ak4376->mutex);
+    int pdn = ucontrol->value.enumerated.item[0];
+    int ret;
 
-    pr_info("%s ak4376->pdn2=%d\n", __func__, ak4376->pdn2);
+    if (pdn > 1)
+        return -EINVAL;
+    ret = ak4376_pdn_control(codec, pdn);
+    if (!ret)
+        ak4376->pdn2 = pdn;
 
-    // if (ak4376->pdn1 == 0)
-    ak4376_pdn_control(codec, ak4376->pdn2);
-
-    return 0;
+    return ret;
 }
 
 static char const* ftm_hp_rev_text[] = {"NG", "OK"};
@@ -503,62 +608,55 @@ static const struct soc_enum ftm_hp_rev_enum = SOC_ENUM_SINGLE_EXT(2, ftm_hp_rev
 static int ftm_hp_rev_get(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
-    int retries = 50;
-    bool pdn = false;
-    u8 devID;
-    u8 chipID;
-    u8 deviceID;
+    int retries = 50, devID, chipID, ret = 0, off_ret;
+    bool powered_here = false;
+    unsigned int deviceID;
 
+    guard(mutex)(&ak4376->mutex);
     if (ak4376->pdn1 == 0) {
-        ak4376_pdn_control(codec, 1);
-        pdn = true;
+        ret = ak4376_pdn_control(codec, 1);
+        if (ret < 0)
+            return ret;
+        powered_here = true;
         mdelay(10);
     }
 
-retry:
-    devID = ak4376_reg_read(codec, AK4376_15_AUDIO_IF_FORMAT);
-    devID &= 0xE0;
-    devID >>= 1;
+    do {
+        devID = ak4376_reg_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+        if (devID < 0) {
+            ret = devID;
+            goto out;
+        }
+        devID = (devID & 0xE0) >> 1;
+        if (devID & 0x30)
+            break;
+        if (retries-- == 0) {
+            ret = -EIO;
+            goto out;
+        }
+        msleep(5);
+    } while (1);
 
-    pr_info("%s: devID 0x%02x\n", __func__, devID);
+    chipID = 0;
     if (devID == 0x20) {
         chipID = ak4376_reg_read(codec, AK4376_21_CHIPID);
-        chipID &= 0x07;
-    } else {
-        chipID = 0;
-    }
-
-    pr_info("%s: chipID 0x%02x\n", __func__, chipID);
-    deviceID = devID + chipID;
-
-    if (!(devID & 0x30)) {
-        pr_err("%s i2c error at retries left: %d, devID:%x\n", __func__, retries, devID);
-        if (retries) {
-            retries--;
-            msleep(5);
-            goto retry;
+        if (chipID < 0) {
+            ret = chipID;
+            goto out;
         }
+        chipID &= 0x07;
     }
-
-    pr_info("%s: ID revision 0x%02x\n", __func__, deviceID);
-    switch (ak4376->deviceID) {
-        case 0x10:
-        case 0x20:
-        case 0x21:
-        case 0x22:
-        case 0x30:
-            ucontrol->value.integer.value[0] = 1;
-            break;
-        default:
-            ucontrol->value.integer.value[0] = 0;
-            break;
+    deviceID = devID + chipID;
+    ucontrol->value.integer.value[0] =
+        deviceID == 0x10 || deviceID == 0x20 || deviceID == 0x21 ||
+        deviceID == 0x22 || deviceID == 0x30;
+out:
+    if (powered_here) {
+        off_ret = ak4376_pdn_control(codec, 0);
+        if (!ret)
+            ret = off_ret;
     }
-
-    if (pdn) {
-        ak4376_pdn_control(codec, 0);
-    }
-
-    return 0;
+    return ret;
 }
 
 static int ftm_hp_rev_put(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
@@ -569,6 +667,7 @@ static int get_pllmode(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value*
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
     ucontrol->value.enumerated.item[0] = ak4376->nPllMode;
@@ -580,6 +679,9 @@ static int set_pllmode(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value*
     struct snd_soc_component* codec = snd_kcontrol_chip(kcontrol);
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
+    if (ucontrol->value.enumerated.item[0] >= ARRAY_SIZE(pllmode_on_select))
+        return -EINVAL;
     ak4376->nPllMode = ucontrol->value.enumerated.item[0];
 
     akdbgprt("\t[AK4376] %s(%d) nPllMode=%d\n", __FUNCTION__, __LINE__, ak4376->nPllMode);
@@ -657,7 +759,7 @@ static const struct snd_kcontrol_new ak4376_snd_controls[] = {
         SOC_ENUM("AK4376 HPL Power-down Resistor", ak4376_dac_enum[6]),
         SOC_ENUM("AK4376 HPR Power-down Resistor", ak4376_dac_enum[7]),
         SOC_ENUM("AK4376 DAC Digital Filter Mode", ak4376_dac_enum[8]),
-        SOC_ENUM("AK4376 BICK Output Frequency", ak4376_dac_enum[9]),
+        SOC_ENUM_EXT("AK4376 BICK Output Frequency", ak4376_bcko_enum, get_bcko, set_bcko),
         SOC_ENUM("AK4376 Digital Filter Mode", ak4376_dac_enum[10]),
         SOC_ENUM("AK4376 Noise Gate", ak4376_dac_enum[11]),
         SOC_ENUM("AK4376 Noise Gate Time", ak4376_dac_enum[12]),
@@ -678,37 +780,46 @@ static const struct snd_kcontrol_new ak4376_snd_controls[] = {
 
 /* DAC control */
 static int ak4376_dac_event2(struct snd_soc_component* codec, int event) {
-    u8 MSmode;
+    int MSmode;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
 
-    MSmode = snd_soc_component_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+    MSmode = ak4376_reg_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+    if (MSmode < 0) return MSmode;
     pr_info("%s event = %d, MSmode = 0x%x, nPllMode=%d \n", __func__, event, MSmode,
             ak4376->nPllMode);
 
     switch (event) {
         case SND_SOC_DAPM_PRE_PMU: /* before widget power up */
             ak4376->nDACOn = 1;
-            snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x01, 0x01);  // PMCP1=1
+            ret = snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x01, 0x01);
+            if (ret < 0) return ret;  // PMCP1=1
             mdelay(6);                                                            // wait 6ms
             udelay(500);                                                          // wait 0.5ms
-            snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x30, 0x30);  // PMLDO1P/N=1
+            ret = snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x30, 0x30);
+            if (ret < 0) return ret;  // PMLDO1P/N=1
             mdelay(1);                                                            // wait 1ms
             break;
         case SND_SOC_DAPM_POST_PMU: /* after widget power up */
-            snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x02, 0x02);  // PMCP2=1
+            ret = snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x02, 0x02);
+            if (ret < 0) return ret;  // PMCP2=1
             mdelay(4);                                                            // wait 4ms
             udelay(500);                                                          // wait 0.5ms
             break;
         case SND_SOC_DAPM_PRE_PMD: /* before widget power down */
-            snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x02, 0x00);  // PMCP2=0
+            ret = snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x02, 0x00);
+            if (ret < 0) return ret;  // PMCP2=0
             break;
         case SND_SOC_DAPM_POST_PMD: /* after widget power down */
-            snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x30, 0x00);  // PMLDO1P/N=0
-            snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x01, 0x00);  // PMCP1=0
+            ret = snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x30, 0x00);
+            if (ret < 0) return ret;  // PMLDO1P/N=0
+            ret = snd_soc_component_update_bits(codec, AK4376_01_POWER_MANAGEMENT2, 0x01, 0x00);
+            if (ret < 0) return ret;  // PMCP1=0
 
             if (ak4376->nPllMode == 0) {
                 if (MSmode & 0x10) {  // Master mode
-                    snd_soc_component_update_bits(codec, AK4376_15_AUDIO_IF_FORMAT, 0x10, 0x00);  // MS bit =
+                    ret = ak4376_serial_update(codec, 0x10, 0x00);
+                    if (ret < 0) return ret;  // MS bit =
                                                                                         // 0
                 }
             }
@@ -728,31 +839,38 @@ static int ak4376_dac_event(struct snd_soc_dapm_widget* w, struct snd_kcontrol* 
 
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
-    ak4376_dac_event2(codec, event);
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
-    return 0;
+    guard(mutex)(&ak4376->mutex);
+    if (!ak4376->pdn1) return -EHOSTDOWN;
+    return ak4376_dac_event2(codec, event);
 }
 
 /* PLL control */
 static int ak4376_pll_event2(struct snd_soc_component* codec, int event) {
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
     pr_info("ak4376_pll_event2 event = %d\n", event);
 
     switch (event) {
         case SND_SOC_DAPM_PRE_PMU:                                     /* before widget power up */
         case SND_SOC_DAPM_POST_PMU:                                    /* after widget power up */
             if ((ak4376->nPllMode == 1) || (ak4376->nPllMode == 2)) {  // 3.18
-                snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x01, 0x01);  // PMPLL=1
+                ret = snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x01, 0x01);
+                if (ret < 0) return ret;  // PMPLL=1
             } else if (ak4376->nPllMode == 3) {                                       // 3.18
-                snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x10, 0x10);  // PMOSC=1
+                ret = snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x10, 0x10);
+                if (ret < 0) return ret;  // PMOSC=1
             }
             break;
         case SND_SOC_DAPM_PRE_PMD:  /* before widget power down */
         case SND_SOC_DAPM_POST_PMD: /* after widget power down */
             if ((ak4376->nPllMode == 1) || (ak4376->nPllMode == 2)) {                 // 3.18
-                snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x01, 0x00);  // PMPLL=0
+                ret = snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x01, 0x00);
+                if (ret < 0) return ret;  // PMPLL=0
             } else if (ak4376->nPllMode == 3) {
-                snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x10, 0x00);  // PMOSC=0
+                ret = snd_soc_component_update_bits(codec, AK4376_00_POWER_MANAGEMENT1, 0x10, 0x00);
+                if (ret < 0) return ret;  // PMOSC=0
             }
             break;
     }
@@ -767,9 +885,11 @@ static int ak4376_pll_event(struct snd_soc_dapm_widget* w, struct snd_kcontrol* 
 
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
-    ak4376_pll_event2(codec, event);
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
-    return 0;
+    guard(mutex)(&ak4376->mutex);
+    if (!ak4376->pdn1) return -EHOSTDOWN;
+    return ak4376_pll_event2(codec, event);
 }
 
 /* HPL Mixer */
@@ -821,10 +941,11 @@ static const struct snd_soc_dapm_route ak4376_intercon[] = {
 };
 
 static int ak4376_set_mcki(struct snd_soc_component* codec, int fs, int rclk) {
-    u8 mode;
-    u8 mode2;
+    int mode;
+    int mode2;
     int mcki_rate;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
 
     akdbgprt("\t[AK4376] %s fs=%d rclk=%d\n", __FUNCTION__, fs, rclk);
 
@@ -841,7 +962,8 @@ static int ak4376_set_mcki(struct snd_soc_component* codec, int fs, int rclk) {
             }
         }
 
-        mode = snd_soc_component_read(codec, AK4376_05_CLOCK_MODE_SELECT);
+        mode = ak4376_reg_read(codec, AK4376_05_CLOCK_MODE_SELECT);
+        if (mode < 0) return mode;
         mode &= ~AK4376_CM;
 
         if (ak4376->lpmode == 0) {  // High Performance Mode
@@ -857,13 +979,16 @@ static int ak4376_set_mcki(struct snd_soc_component* codec, int fs, int rclk) {
                     break;
                 case 256:
                     mode |= AK4376_CM_0;
-                    mode2 = snd_soc_component_read(codec, AK4376_24_MODE_CONTROL);
+                    mode2 = ak4376_reg_read(codec, AK4376_24_MODE_CONTROL);
+                    if (mode2 < 0) return mode2;
                     if (fs <= 12000) {
                         mode2 |= 0x40;  // DSMLP=1
-                        snd_soc_component_write(codec, AK4376_24_MODE_CONTROL, mode2);
+                        ret = snd_soc_component_write(codec, AK4376_24_MODE_CONTROL, mode2);
+                        if (ret < 0) return ret;
                     } else {
                         mode2 &= ~0x40;  // DSMLP=0
-                        snd_soc_component_write(codec, AK4376_24_MODE_CONTROL, mode2);
+                        ret = snd_soc_component_write(codec, AK4376_24_MODE_CONTROL, mode2);
+                        if (ret < 0) return ret;
                     }
                     break;
                 case 512:
@@ -900,22 +1025,26 @@ static int ak4376_set_mcki(struct snd_soc_component* codec, int fs, int rclk) {
             }
         }
 
-        snd_soc_component_write(codec, AK4376_05_CLOCK_MODE_SELECT, mode);
+        ret = snd_soc_component_write(codec, AK4376_05_CLOCK_MODE_SELECT, mode);
+
+        if (ret < 0) return ret;
     }
 
     return 0;
 }
 
 static int ak4376_set_pllblock(struct snd_soc_component* codec, int fs) {
-    u8 mode;
+    int mode;
     int nMClk, nPLLClk, nRefClk;
     int PLDbit, PLMbit, MDIVbit;
     int PLLMCKI;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
 
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
-    mode = snd_soc_component_read(codec, AK4376_05_CLOCK_MODE_SELECT);
+    mode = ak4376_reg_read(codec, AK4376_05_CLOCK_MODE_SELECT);
+    if (mode < 0) return mode;
     mode &= ~AK4376_CM;
 
     if (fs <= 24000) {
@@ -932,7 +1061,9 @@ static int ak4376_set_pllblock(struct snd_soc_component* codec, int fs) {
         nMClk = 64 * fs;
     }
 
-    snd_soc_component_write(codec, AK4376_05_CLOCK_MODE_SELECT, mode);
+    ret = snd_soc_component_write(codec, AK4376_05_CLOCK_MODE_SELECT, mode);
+
+    if (ret < 0) return ret;
 
     if ((fs % 8000) == 0) {
         nPLLClk = 122880000;
@@ -1007,21 +1138,28 @@ static int ak4376_set_pllblock(struct snd_soc_component* codec, int fs) {
     MDIVbit--;
 
     // PLD15-0
-    snd_soc_component_write(codec, AK4376_0F_PLL_REF_CLK_DIVIDER1, ((PLDbit & 0xFF00) >> 8));
-    snd_soc_component_write(codec, AK4376_10_PLL_REF_CLK_DIVIDER2, ((PLDbit & 0x00FF) >> 0));
+    ret = snd_soc_component_write(codec, AK4376_0F_PLL_REF_CLK_DIVIDER1, ((PLDbit & 0xFF00) >> 8));
+    if (ret < 0) return ret;
+    ret = snd_soc_component_write(codec, AK4376_10_PLL_REF_CLK_DIVIDER2, ((PLDbit & 0x00FF) >> 0));
+    if (ret < 0) return ret;
     // PLM15-0
-    snd_soc_component_write(codec, AK4376_11_PLL_FB_CLK_DIVIDER1, ((PLMbit & 0xFF00) >> 8));
-    snd_soc_component_write(codec, AK4376_12_PLL_FB_CLK_DIVIDER2, ((PLMbit & 0x00FF) >> 0));
+    ret = snd_soc_component_write(codec, AK4376_11_PLL_FB_CLK_DIVIDER1, ((PLMbit & 0xFF00) >> 8));
+    if (ret < 0) return ret;
+    ret = snd_soc_component_write(codec, AK4376_12_PLL_FB_CLK_DIVIDER2, ((PLMbit & 0x00FF) >> 0));
+    if (ret < 0) return ret;
 
     // if (ak4376_data->pdata->nPllMode == 1 ) { //BICK_PLL (Slave)
     if (ak4376->nPllMode == 1) {  // BICK_PLL (Slave)
-        snd_soc_component_update_bits(codec, AK4376_0E_PLL_CLK_SOURCE_SELECT, 0x03, 0x01);  // PLS=1(BICK)
+        ret = snd_soc_component_update_bits(codec, AK4376_0E_PLL_CLK_SOURCE_SELECT, 0x03, 0x01);
+        if (ret < 0) return ret;  // PLS=1(BICK)
     } else {  // MCKI PLL (Slave/Master)
-        snd_soc_component_update_bits(codec, AK4376_0E_PLL_CLK_SOURCE_SELECT, 0x03, 0x00);  // PLS=0(MCKI)
+        ret = snd_soc_component_update_bits(codec, AK4376_0E_PLL_CLK_SOURCE_SELECT, 0x03, 0x00);
+        if (ret < 0) return ret;  // PLS=0(MCKI)
     }
 
     // MDIV7-0
-    snd_soc_component_write(codec, AK4376_14_DAC_CLK_DIVIDER, MDIVbit);
+    ret = snd_soc_component_write(codec, AK4376_14_DAC_CLK_DIVIDER, MDIVbit);
+    if (ret < 0) return ret;
 
     return 0;
 }
@@ -1039,7 +1177,8 @@ static int ak4376_set_timer(struct snd_soc_component* codec) {
     nfs = ak4376->fs1;
 
     // LVDTM2-0 bits set
-    ret = snd_soc_component_read(codec, AK4376_03_POWER_MANAGEMENT4);
+    ret = ak4376_reg_read(codec, AK4376_03_POWER_MANAGEMENT4);
+    if (ret < 0) return ret;
     curdata = (ret & 0x70) >> 4;  // Current data Save
     ret &= ~0x70;
     do {
@@ -1050,11 +1189,13 @@ static int ak4376_set_timer(struct snd_soc_component* codec) {
     } while (lvdtm < 7);  // LVDTM2-0 = 0~7
 
     if (curdata != lvdtm) {
-        snd_soc_component_write(codec, AK4376_03_POWER_MANAGEMENT4, (ret | (lvdtm << 4)));
+        ret = snd_soc_component_write(codec, AK4376_03_POWER_MANAGEMENT4, (ret | (lvdtm << 4)));
+        if (ret < 0) return ret;
     }
 
     // VDDTM3-0 bits set
-    ret = snd_soc_component_read(codec, AK4376_04_OUTPUT_MODE_SETTING);
+    ret = ak4376_reg_read(codec, AK4376_04_OUTPUT_MODE_SETTING);
+    if (ret < 0) return ret;
     curdata = (ret & 0x3C) >> 2;  // Current data Save
     ret &= ~0x3C;
     do {
@@ -1065,19 +1206,22 @@ static int ak4376_set_timer(struct snd_soc_component* codec) {
     } while (vddtm < 8);  // VDDTM3-0 = 0~8
 
     if (curdata != vddtm) {
-        snd_soc_component_write(codec, AK4376_04_OUTPUT_MODE_SETTING, (ret | (vddtm << 2)));
+        ret = snd_soc_component_write(codec, AK4376_04_OUTPUT_MODE_SETTING, (ret | (vddtm << 2)));
+        if (ret < 0) return ret;
     }
 
     return 0;
 }
 
 static int ak4376_hw_params_set(struct snd_soc_component* codec, int nfs1) {
-    u8 fs;
+    int fs;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
 
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
-    fs = snd_soc_component_read(codec, AK4376_05_CLOCK_MODE_SELECT);
+    fs = ak4376_reg_read(codec, AK4376_05_CLOCK_MODE_SELECT);
+    if (fs < 0) return fs;
     fs &= ~AK4376_FS;
 
     switch (nfs1) {
@@ -1123,49 +1267,106 @@ static int ak4376_hw_params_set(struct snd_soc_component* codec, int nfs1) {
         default:
             return -EINVAL;
     }
-    snd_soc_component_write(codec, AK4376_05_CLOCK_MODE_SELECT, fs);
+    ret = snd_soc_component_write(codec, AK4376_05_CLOCK_MODE_SELECT, fs);
+    if (ret < 0) return ret;
 
     if (ak4376->nPllMode == 0) {                                           // PLL Off
-        snd_soc_component_update_bits(codec, AK4376_13_DAC_CLK_SOURCE, 0x03, 0x00);  // DACCKS=0
-        ak4376_set_mcki(codec, nfs1, ak4376->rclk);
+        ret = snd_soc_component_update_bits(codec, AK4376_13_DAC_CLK_SOURCE, 0x03, 0x00);
+        if (ret < 0) return ret;  // DACCKS=0
+        ret = ak4376_set_mcki(codec, nfs1, ak4376->rclk);
+        if (ret < 0) return ret;
     } else if (ak4376->nPllMode == 3) {                                    // XTAL MODE
-        snd_soc_component_update_bits(codec, AK4376_13_DAC_CLK_SOURCE, 0x03, 0x02);  // DACCKS=2
-        ak4376_set_mcki(codec, nfs1, ak4376->rclk);
+        ret = snd_soc_component_update_bits(codec, AK4376_13_DAC_CLK_SOURCE, 0x03, 0x02);
+        if (ret < 0) return ret;  // DACCKS=2
+        ret = ak4376_set_mcki(codec, nfs1, ak4376->rclk);
+        if (ret < 0) return ret;
     } else {                                                               // PLL mode
-        snd_soc_component_update_bits(codec, AK4376_13_DAC_CLK_SOURCE, 0x03, 0x01);  // DACCKS=1
-        ak4376_set_pllblock(codec, nfs1);
+        ret = snd_soc_component_update_bits(codec, AK4376_13_DAC_CLK_SOURCE, 0x03, 0x01);
+        if (ret < 0) return ret;  // DACCKS=1
+        ret = ak4376_set_pllblock(codec, nfs1);
+        if (ret < 0) return ret;
     }
 
-    ak4376_set_timer(codec);
+    ret = ak4376_set_timer(codec);
+
+    if (ret < 0) return ret;
 
     return 0;
+}
+
+static int ak4376_serial_update(struct snd_soc_component* codec, unsigned int mask,
+                                unsigned int value) {
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
+
+    lockdep_assert_held(&ak4376->mutex);
+    if (ak4376->pdn1) {
+        ret = regmap_update_bits(ak4376->regmap, AK4376_15_AUDIO_IF_FORMAT, mask, value);
+        if (ret < 0) return ret;
+    }
+    ak4376->serial_bits = (ak4376->serial_bits & ~mask) | (value & mask);
+    ak4376->serial_mask |= mask;
+    return 0;
+}
+
+static int ak4376_set_bclk_ratio(struct snd_soc_dai* dai, unsigned int ratio) {
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(dai->component);
+    int ret;
+
+    if (ratio != 32 && ratio != 48 && ratio != 64) return -EINVAL;
+    guard(mutex)(&ak4376->mutex);
+    ret = ak4376_serial_update(dai->component, 0x08, ratio == 32 ? 0x08 : 0);
+    if (!ret)
+        ak4376->nBickFreq = ratio == 32 ? 0 : ratio == 48 ? 1 : 2;
+    return ret;
 }
 
 static int ak4376_hw_params(struct snd_pcm_substream* substream, struct snd_pcm_hw_params* params,
                             struct snd_soc_dai* dai) {
     struct snd_soc_component* codec = dai->component;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    unsigned int width;
+    int ret;
 
+    guard(mutex)(&ak4376->mutex);
+    switch (params_width(params)) {
+        case 16:
+            width = 0x01;
+            break;
+        case 24:
+            width = 0x00;
+            break;
+        case 32:
+            width = 0x02;
+            break;
+        default:
+            return -EINVAL;
+    }
+    if (dai->bclk_ratio && dai->bclk_ratio < 2 * params_width(params))
+        return -EINVAL;
+    ret = ak4376_pdn_control(codec, 1);
+    if (ret < 0) return ret;
+    ret = ak4376_serial_update(codec, 0x03, width);
+    if (ret < 0)
+        return ret;
     ak4376->fs1 = params_rate(params);
-
-    printk("\t[AKM test] %s dai->name=%s\n", __FUNCTION__, dai->name);  // AKM test
-    ak4376_hw_params_set(codec, ak4376->fs1);
-
-    return 0;
+    return ak4376_hw_params_set(codec, ak4376->fs1);
 }
 
 static int ak4376_set_dai_sysclk(struct snd_soc_dai* dai, int clk_id, unsigned int freq, int dir) {
     struct snd_soc_component* codec = dai->component;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
+    int ret;
 
+    guard(mutex)(&ak4376->mutex);
     akdbgprt("\t[AK4376] %s freq=%dHz(%d)\n", __FUNCTION__, freq, __LINE__);
 
-    ak4376_pdn_control(codec, 1);
-
+    ret = ak4376_pdn_control(codec, 1);
+    if (ret < 0) return ret;
     ak4376->rclk = freq;
 
     if ((ak4376->nPllMode == 0) || (ak4376->nPllMode == 3)) {  // Not PLL mode
-        ak4376_set_mcki(codec, ak4376->fs1, freq);
+        return ak4376_set_mcki(codec, ak4376->fs1, freq);
     }
 
     return 0;
@@ -1174,15 +1375,10 @@ static int ak4376_set_dai_sysclk(struct snd_soc_dai* dai, int clk_id, unsigned i
 static int ak4376_set_dai_fmt(struct snd_soc_dai* dai, unsigned int fmt) {
     struct snd_soc_component* codec = dai->component;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
-    u8 format;
+    unsigned int format = 0;
 
-    pr_info("%s fmt=0x%x, deviceID=%d \n", __func__, fmt, ak4376->deviceID);
-
-    ak4376_pdn_control(codec, 1);
-
-    /* set master/slave audio interface */
-    format = snd_soc_component_read(codec, AK4376_15_AUDIO_IF_FORMAT);
-    format &= ~AK4376_DIF;
+    if ((fmt & SND_SOC_DAIFMT_INV_MASK) != SND_SOC_DAIFMT_NB_NF) return -EINVAL;
+    guard(mutex)(&ak4376->mutex);
 
     switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
         case SND_SOC_DAIFMT_BC_FC:
@@ -1207,11 +1403,9 @@ static int ak4376_set_dai_fmt(struct snd_soc_dai* dai, unsigned int fmt) {
             return -EINVAL;
     }
 
-    /* set format */
-    pr_info("%s format=0x%x\n", __func__, format);
-    snd_soc_component_write(codec, AK4376_15_AUDIO_IF_FORMAT, format);
-
-    return 0;
+    if ((format & AK4376_MASTER_MODE) && ak4376->nBickFreq == 1)
+        return -EINVAL;
+    return ak4376_serial_update(codec, AK4376_DIF, format);
 }
 
 static bool ak4376_readable(struct device* dev, unsigned int reg) {
@@ -1258,66 +1452,12 @@ static bool ak4376_writeable(struct device* dev, unsigned int reg) {
     return ret;
 }
 
-static unsigned int ak4376_i2c_read(struct snd_soc_component* codec, unsigned int reg) {
+static int ak4376_reg_read(struct snd_soc_component* codec, unsigned int reg) {
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
-    int ret = -1;
-    unsigned char tx[1], rx[1];
+    unsigned int value;
+    int ret = regmap_read(ak4376->regmap, reg, &value);
 
-    struct i2c_msg xfer[2];
-    struct i2c_client* client = ak4376->i2c;
-
-    tx[0] = reg;
-    rx[0] = 0;
-
-    /* Write register */
-    xfer[0].addr = client->addr;
-    xfer[0].flags = 0;
-    xfer[0].len = 1;
-    xfer[0].buf = tx;
-
-    /* Read data */
-    xfer[1].addr = client->addr;
-    xfer[1].flags = I2C_M_RD;
-    xfer[1].len = 1;
-    xfer[1].buf = rx;
-
-    ret = i2c_transfer(client->adapter, xfer, 2);
-
-    if (ret != 2) {
-        akdbgprt("\t[ak4376] %s error ret = %d \n", __FUNCTION__, ret);
-    }
-
-    return (unsigned int)rx[0];
-}
-
-static unsigned int ak4376_reg_read(struct snd_soc_component* codec, unsigned int reg) {
-    unsigned char tx[1];
-    int wlen, rlen;
-    int ret = 0;
-    unsigned int rdata = 0;
-    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
-
-    if (ak4376->pdn1 == 0) {
-        rdata = snd_soc_component_read(codec, reg);
-        dev_dbg(codec->dev, "%s Read cache\n", __FUNCTION__);
-    } else if ((ak4376->pdn1 == 1) || (ak4376->pdn1 == 2)) {
-        wlen = 1;
-        rlen = 1;
-        tx[0] = reg;
-
-        ret = ak4376_i2c_read(codec, reg);
-
-        dev_dbg(codec->dev, "%s Read IC register, reg=0x%x val=0x%x\n", __FUNCTION__, reg, ret);
-
-        if (ret < 0) {
-            dev_dbg(codec->dev, "%s error ret = %d\n", __FUNCTION__, ret);
-            rdata = -EIO;
-        } else {
-            rdata = ret;
-        }
-    }
-
-    return rdata;
+    return ret ? ret : value;
 }
 
 // * for AK4376
@@ -1331,62 +1471,32 @@ static int ak4376_trigger(struct snd_pcm_substream* substream, int cmd,
 }
 
 static int ak4376_set_bias_level(struct snd_soc_component* codec, enum snd_soc_bias_level level) {
-    pr_info("%s: current bias_level=%d\n", __func__,
-            snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)));
-    pr_info("%s: set bias_level=%d\n", __func__, level);
+    struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
-    switch (level) {
-        case SND_SOC_BIAS_ON:
-            break;
-        case SND_SOC_BIAS_PREPARE:
-            if (snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)) == SND_SOC_BIAS_STANDBY)
-                akdbgprt("\t[AK4376] %s(%d) codec->dapm.bias_level == SND_SOC_BIAS_STANDBY\n",
-                         __FUNCTION__, __LINE__);
-
-            if (snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)) == SND_SOC_BIAS_ON)
-                akdbgprt("\t[AK4376] %s(%d) codec->dapm.bias_level >= SND_SOC_BIAS_ON\n",
-                         __FUNCTION__, __LINE__);
-            break;
-        case SND_SOC_BIAS_STANDBY:
-            if (snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)) == SND_SOC_BIAS_PREPARE) {
-                akdbgprt("\t[AK4376] %s(%d) codec->dapm.bias_level == SND_SOC_BIAS_PREPARE\n",
-                         __FUNCTION__, __LINE__);
-                // ak4376_pdn_control(codec, 0);
-            }
-
-            if (snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)) == SND_SOC_BIAS_OFF)
-                akdbgprt("\t[AK4376] %s(%d) codec->dapm.bias_level == SND_SOC_BIAS_OFF\n",
-                         __FUNCTION__, __LINE__);
-            break;
-        case SND_SOC_BIAS_OFF:
-            if (snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)) == SND_SOC_BIAS_STANDBY) {
-                akdbgprt("\t[AK4376] %s(%d) codec->dapm.bias_level == SND_SOC_BIAS_STANDBY\n",
-                         __FUNCTION__, __LINE__);
-                if (ftm_pdn_on) {
-                    ak4376_pdn_control(codec, 0);
-                    ftm_pdn_on = false;
-                }
-            }
-            break;
-    }
-
+    guard(mutex)(&ak4376->mutex);
+    if (level == SND_SOC_BIAS_OFF) return ak4376_pdn_control(codec, 0);
     return 0;
 }
 
 static int ak4376_set_dai_mute(struct snd_soc_dai* dai, int mute, int stream) {
-    u8 MSmode;
+    int MSmode, ret;
     struct snd_soc_component* codec = dai->component;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
+    guard(mutex)(&ak4376->mutex);
     pr_info("%s enter, mute=%d \n", __func__, mute);
     akdbgprt("\t[AK4376] %s(%d) snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec))=%d\n", __FUNCTION__, __LINE__,
              snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)));
 
     if (ak4376->nPllMode == 0) {
         if (ak4376->nDACOn == 0) {
-            MSmode = snd_soc_component_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+            MSmode = ak4376_reg_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+            if (MSmode < 0)
+                return MSmode;
             if (MSmode & 0x10) {                                                    // Master mode
-                snd_soc_component_update_bits(codec, AK4376_15_AUDIO_IF_FORMAT, 0x10, 0x00);  // MS bit = 0
+                ret = ak4376_serial_update(codec, 0x10, 0x00);
+                if (ret < 0)
+                    return ret;  // MS bit = 0
             }
         }
     }
@@ -1394,7 +1504,7 @@ static int ak4376_set_dai_mute(struct snd_soc_dai* dai, int mute, int stream) {
     if (snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(codec)) <= SND_SOC_BIAS_STANDBY) {
         akdbgprt("\t[AK4376] %s(%d) codec->dapm.bias_level <= SND_SOC_BIAS_STANDBY\n", __FUNCTION__,
                  __LINE__);
-        ak4376_pdn_control(codec, 0);
+        return ak4376_pdn_control(codec, 0);
     }
 
     return 0;
@@ -1411,6 +1521,7 @@ static const struct snd_soc_dai_ops ak4376_dai_ops = {
         .hw_params = ak4376_hw_params,
         .set_sysclk = ak4376_set_dai_sysclk,
         .set_fmt = ak4376_set_dai_fmt,
+        .set_bclk_ratio = ak4376_set_bclk_ratio,
         .trigger = ak4376_trigger,
         .mute_stream = ak4376_set_dai_mute,
 };
@@ -1431,21 +1542,23 @@ static struct snd_soc_dai_driver ak4376_dai[] = {
 };
 
 static int ak4376_init_reg(struct snd_soc_component* codec) {
-    u8 devID;
-    u8 chipID;
+    int devID, chipID, ret;
     struct ak4376_priv* ak4376 = snd_soc_component_get_drvdata(codec);
 
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
     ak4376->deviceID = -1;
-    ak4376_pdn_control(codec, 1);
+    ret = ak4376_pdn_control(codec, 1);
+    if (ret < 0) return ret;
 
     devID = ak4376_reg_read(codec, AK4376_15_AUDIO_IF_FORMAT);
+    if (devID < 0) return devID;
     devID &= 0xE0;
     devID >>= 1;
 
     if (devID == 0x20) {
         chipID = ak4376_reg_read(codec, AK4376_21_CHIPID);
+        if (chipID < 0) return chipID;
         chipID &= 0x07;
     } else {
         chipID = 0;
@@ -1482,9 +1595,7 @@ static int ak4376_init_reg(struct snd_soc_component* codec) {
             break;
     }
 
-    ak4376_update_register(codec);
-
-    return 0;
+    return ak4376_update_register(codec);
 }
 
 static int ak4376_probe(struct snd_soc_component* codec) {
@@ -1494,13 +1605,13 @@ static int ak4376_probe(struct snd_soc_component* codec) {
     /* optional TVDD/AVDD rails (ak4376,tvdd-supply / ak4376,avdd-supply) */
     ak4376->ak4376_tvdd = devm_regulator_get_optional(codec->dev, "tvdd");
     if (IS_ERR(ak4376->ak4376_tvdd)) {
-        if (PTR_ERR(ak4376->ak4376_tvdd) == -EPROBE_DEFER) return -EPROBE_DEFER;
+        if (PTR_ERR(ak4376->ak4376_tvdd) != -ENODEV) return PTR_ERR(ak4376->ak4376_tvdd);
         ak4376->ak4376_tvdd = NULL;
         dev_dbg(codec->dev, "no tvdd regulator\n");
     }
     ak4376->ak4376_avdd = devm_regulator_get_optional(codec->dev, "avdd");
     if (IS_ERR(ak4376->ak4376_avdd)) {
-        if (PTR_ERR(ak4376->ak4376_avdd) == -EPROBE_DEFER) return -EPROBE_DEFER;
+        if (PTR_ERR(ak4376->ak4376_avdd) != -ENODEV) return PTR_ERR(ak4376->ak4376_avdd);
         ak4376->ak4376_avdd = NULL;
         dev_dbg(codec->dev, "no avdd regulator\n");
     }
@@ -1512,7 +1623,12 @@ static int ak4376_probe(struct snd_soc_component* codec) {
     ak4376_codec = codec;
 #endif
 
-    ak4376_init_reg(codec);
+    guard(mutex)(&ak4376->mutex);
+    ret = ak4376_init_reg(codec);
+    if (ret < 0) {
+        ak4376_pdn_control(codec, 0);
+        return ret;
+    }
 
     akdbgprt("\t[AK4376 Effect] %s(%d)\n", __FUNCTION__, __LINE__);
 
@@ -1550,9 +1666,7 @@ static void ak4376_remove(struct snd_soc_component* codec) {
 static int ak4376_suspend(struct snd_soc_component* codec) {
     akdbgprt("\t[AK4376] %s(%d)\n", __FUNCTION__, __LINE__);
 
-    ak4376_set_bias_level(codec, SND_SOC_BIAS_OFF);
-
-    return 0;
+    return ak4376_set_bias_level(codec, SND_SOC_BIAS_OFF);
 }
 
 static int ak4376_resume(struct snd_soc_component* codec) {
@@ -1622,32 +1736,21 @@ static int ak4376_i2c_probe(struct i2c_client* i2c) {
 
     i2c_set_clientdata(i2c, ak4376);
 
+    mutex_init(&ak4376->mutex);
     ak4376->i2c = i2c;
     ak4376->pdn1 = 0;
     ak4376->pdn2 = 0;
     ak4376->priv_pdn_en = NULL;
 
     ret2 = of_get_named_gpio(i2c->dev.of_node, "ak4376,reset-gpio", 0);
-    if (ret2 == -EPROBE_DEFER) return ret2;
-    if (ret2 < 0) {
-        dev_dbg(&i2c->dev, "%s(%d) cannot get pdn_en gpio\n", __func__, __LINE__);
-        ak4376->pdn1 = 2;  /* No use GPIO control */
-    } else {
+    if (ret2 >= 0) {
+        ret = devm_gpio_request_one(&i2c->dev, ret2, GPIOF_OUT_INIT_LOW, "ak4376-pdn");
+        if (ret) return dev_err_probe(&i2c->dev, ret, "Cannot request PDN GPIO\n");
         ak4376->priv_pdn_en = gpio_to_desc(ret2);
-        if (!ak4376->priv_pdn_en) {
-            ak4376->pdn1 = 2;  /* No use GPIO control */
-        } else {
-            ret2 = gpiod_direction_output(ak4376->priv_pdn_en, 1);
-            if (ret2) {
-                pr_info("%s pdn_en=1 fail, ret2=%d\n", __func__, ret2);
-                gpiod_put(ak4376->priv_pdn_en);
-                ak4376->priv_pdn_en = NULL;
-                ak4376->pdn1 = 2;
-            } else {
-                akdbgprt("\t[AK4376] %s(%d) pdn_en=1\n", __FUNCTION__, __LINE__);
-            }
-        }
+    } else if (ret2 != -ENOENT && ret2 != -ENODATA) {
+        return dev_err_probe(&i2c->dev, ret2, "Cannot get PDN GPIO\n");
     }
+    regcache_cache_only(ak4376->regmap, true);
 
     ret = devm_snd_soc_register_component(&i2c->dev, &soc_codec_dev_ak4376, ak4376_dai,
                                           ARRAY_SIZE(ak4376_dai));

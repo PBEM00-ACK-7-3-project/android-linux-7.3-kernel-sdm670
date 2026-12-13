@@ -4,37 +4,59 @@
 $id: http://devicetree.org/schemas/sound/qcom,msm8916-wcd-digital-codec.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Qualcomm MSM8916 WCD Digital Audio Codec
+title: Qualcomm MSM8916 and SDM660 WCD Digital Audio Codec
 
 maintainers:
   - Srinivas Kandagatla <srinivas.kandagatla@linaro.org>
 
-description:
-  The digital WCD audio codec found on Qualcomm MSM8916 LPASS.
+description: |
+  The digital WCD audio codec found on Qualcomm MSM8916 and SDM660 LPASS.
+  SDM660 has two independent capture serial interfaces and five decimators.
+  Its register access clock is the Q6 AFE INT_MCLK_0 (firmware clock ID 0x305,
+  clock provider index 51), running at 9.6 MHz. There is no separate AHB clock
+  input on this variant. AFE MI2S bit clocks are owned by the CPU DAI, not this
+  codec. Digital microphone support does not include an external smart-mic
+  coprocessor or its firmware/control interface.
 
 properties:
   compatible:
     oneOf:
       - items:
-          - enum:
-              - qcom,sdm660-wcd-digital-codec
+          - const: qcom,sdm660-wcd-digital-codec
           - const: qcom,msm8916-wcd-digital-codec
-
       - const: qcom,msm8916-wcd-digital-codec
 
   reg:
     maxItems: 1
 
   clocks:
+    minItems: 1
     maxItems: 2
 
   clock-names:
-    items:
-      - const: ahbix-clk
-      - const: mclk
+    minItems: 1
+    maxItems: 2
 
   '#sound-dai-cells':
     const: 1
+    description: |
+      DAI 0 is RX playback. DAI 1 is TX1 capture (SDM660 INT3 MI2S TX,
+      up to four channels). SDM660 additionally provides DAI 2, independent
+      TX2 capture (INT2 MI2S TX, up to two channels). SDM660 capture uses
+      48 kHz, 16-bit samples; the decimators retain the donor reset rate.
+
+  pinctrl-names:
+    items:
+      - const: cdc-active
+      - const: cdc-sleep
+    description: |
+      Optional codec PDM, DMIC and companion signal pin states. The driver
+      selects cdc-active only after MCLK is enabled and cdc-sleep before disabling
+      MCLK. Do not use default, init, sleep or idle names; the driver core or
+      ASoC could select those outside this codec's clocked PM callbacks.
+
+  pinctrl-0: true
+  pinctrl-1: true
 
 required:
   - compatible
@@ -43,19 +65,58 @@ required:
   - clock-names
   - '#sound-dai-cells'
 
+dependencies:
+  pinctrl-names: [pinctrl-0, pinctrl-1]
+  pinctrl-0: [pinctrl-names, pinctrl-1]
+  pinctrl-1: [pinctrl-names, pinctrl-0]
+
 allOf:
   - $ref: dai-common.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,sdm660-wcd-digital-codec
+    then:
+      properties:
+        clocks:
+          maxItems: 1
+        clock-names:
+          items:
+            - const: mclk
+    else:
+      properties:
+        clocks:
+          minItems: 2
+        clock-names:
+          items:
+            - const: ahbix-clk
+            - const: mclk
 
 unevaluatedProperties: false
 
 examples:
   - |
     #include <dt-bindings/clock/qcom,gcc-msm8916.h>
-    audio-codec@771c000 {
+    codec@771c000 {
         compatible = "qcom,msm8916-wcd-digital-codec";
         reg = <0x0771c000 0x400>;
         clocks = <&gcc GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_CLK>,
                  <&gcc GCC_CODEC_DIGCODEC_CLK>;
         clock-names = "ahbix-clk", "mclk";
         #sound-dai-cells = <1>;
+    };
+  - |
+    #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+    audio-codec@62ec0000 {
+        compatible = "qcom,sdm660-wcd-digital-codec",
+                     "qcom,msm8916-wcd-digital-codec";
+        reg = <0x62ec0000 0x1000>;
+        clocks = <&q6afecc LPASS_CLK_ID_INT_MCLK_0 1>;
+        clock-names = "mclk";
+        #sound-dai-cells = <1>;
+        sound-name-prefix = "Digital";
+        pinctrl-names = "cdc-active", "cdc-sleep";
+        pinctrl-0 = <&cdc_pdm_active &cdc_dmic_active>;
+        pinctrl-1 = <&cdc_pdm_sleep &cdc_dmic_sleep>;
     };
