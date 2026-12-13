@@ -197,8 +197,21 @@ static int pdr_notifier_new_server(struct qmi_handle *qmi,
 
 	mutex_lock(&pdr->list_lock);
 	list_for_each_entry(pds, &pdr->lookups, node) {
-		if (pds->service == svc->service &&
-		    pds->instance == svc->instance) {
+		if (pds->service != svc->service)
+			continue;
+
+		/*
+		 * The instance normally comes from the locator response, but
+		 * a DSP that never announces the locator service still runs
+		 * the notifier: adopt the announced instance and attach, the
+		 * way a client that queried the DSP servreg directly would.
+		 */
+		if (pds->need_locator_lookup) {
+			pds->instance = svc->instance;
+			pds->need_locator_lookup = false;
+		}
+
+		if (pds->instance == svc->instance) {
 			pds->service_connected = true;
 			pds->need_notifier_register = true;
 			pds->addr.sq_family = AF_QIPCRTR;
@@ -222,7 +235,8 @@ static void pdr_notifier_del_server(struct qmi_handle *qmi,
 	mutex_lock(&pdr->list_lock);
 	list_for_each_entry(pds, &pdr->lookups, node) {
 		if (pds->service == svc->service &&
-		    pds->instance == svc->instance) {
+		    (pds->instance == svc->instance ||
+		     pds->need_locator_lookup)) {
 			pds->service_connected = false;
 			pds->need_notifier_remove = true;
 			pds->addr.sq_node = 0;
@@ -689,8 +703,18 @@ struct pdr_handle *pdr_handle_alloc(void (*status)(int state,
 	if (ret < 0)
 		goto release_qmi_handle;
 
+	/* Discover notifier services even when no locator is available.
+	 * Wildcard version and instance values allow the notifier callback
+	 * to use the instance advertised by the remote service. */
+	ret = qmi_add_lookup(&pdr->notifier_hdl, QMI_SERVICE_ID_SERVREG_NOTIF,
+			     0, 0);
+	if (ret < 0)
+		goto release_notifier_handle;
+
 	return_ptr(pdr);
 
+release_notifier_handle:
+	qmi_handle_release(&pdr->notifier_hdl);
 release_qmi_handle:
 	qmi_handle_release(&pdr->locator_hdl);
 destroy_indack:

@@ -718,11 +718,17 @@ static struct qcom_pdm_data *qcom_pdm_start(void)
 			goto err_stop;
 	}
 
-	ret = qmi_add_server(&data->handle, QMI_SERVICE_ID_SERVREG_LOC,
-			     SERVREG_QMI_VERSION, SERVREG_QMI_INSTANCE);
-	if (ret) {
-		pr_err("PDM: error adding server %d\n", ret);
-		goto err_stop;
+	/* SDM670 uses remote service announcements for PDR discovery;
+	 * do not register a competing local locator on this platform. */
+	if (!of_machine_is_compatible("qcom,sdm670")) {
+		ret = qmi_add_server(&data->handle, QMI_SERVICE_ID_SERVREG_LOC,
+				     SERVREG_QMI_VERSION, SERVREG_QMI_INSTANCE);
+		if (ret) {
+			pr_err("PDM: error adding server %d\n", ret);
+			goto err_stop;
+		}
+	} else {
+		pr_info("PDM: local servreg locator disabled on sdm670\n");
 	}
 
 	return data;

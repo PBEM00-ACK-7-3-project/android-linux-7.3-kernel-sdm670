@@ -43,6 +43,15 @@ struct qrtr_ctrl_pkt {
 			__le32 node;
 			__le32 port;
 		} client;
+
+		/* Extended HELLO as spoken by legacy IPC Router peers:
+		 * checksum seeds the slot before the payload sum is taken */
+		struct {
+			__le32 checksum;
+			__le32 versions;
+			__le32 capability;
+			__le32 reserved;
+		} hello;
 	};
 } __packed;
 

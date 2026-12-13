@@ -26,6 +26,11 @@
 
 #define QRTR_PORT_CTRL_LEGACY 0xffff
 
+/* Extended HELLO dialect of 4.x-era IPC Router peers: the payload must
+ * checksum to the pre-seeded magic for the peer to bring the link up */
+#define QRTR_HELLO_MAGIC 0xe110
+#define QRTR_HELLO_VER_BITMASK (BIT(1) | BIT(3))
+
 /**
  * struct qrtr_hdr_v1 - (I|R)PCrouter packet header version 1
  * @version: protocol version
@@ -436,8 +441,19 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
 
 	spin_lock_irqsave(&qrtr_nodes_lock, flags);
 	radix_tree_insert(&qrtr_nodes, nid, node);
-	if (node->nid == QRTR_EP_NID_AUTO)
+	if (node->nid == QRTR_EP_NID_AUTO) {
 		WRITE_ONCE(node->nid, nid);
+		/*
+		 * The initial HELLO left before any remote id was known and
+		 * could only address the AUTO placeholder, which
+		 * handshake-stateful routers discard without recording us as
+		 * a peer; they then silently drop every later packet from
+		 * this endpoint while their own announcements keep flowing.
+		 * Re-run the handshake against the id just learned.
+		 */
+		node->hello_sent = false;
+		schedule_delayed_work(&node->say_hello, 0);
+	}
 	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
 }
 
@@ -591,6 +607,27 @@ static struct sk_buff *qrtr_alloc_ctrl_packet(struct qrtr_ctrl_pkt **pkt,
 	return skb;
 }
 
+/*
+ * Sums the control packet payload the same way legacy IPC Router peers
+ * validate it: 16-bit halves of each word accumulated and folded, then
+ * complemented. The checksum slot must carry the magic while summing.
+ */
+static u32 qrtr_hello_checksum(struct qrtr_ctrl_pkt *pkt)
+{
+	u32 checksum = 0;
+	int i;
+
+	for (i = 0; i < sizeof(*pkt) / sizeof(u32); i++) {
+		u32 word = le32_to_cpu(((__le32 *)pkt)[i]);
+
+		checksum += (word >> 16) + (word & 0xffff);
+	}
+	while (checksum > 0xffff)
+		checksum = (checksum & 0xffff) + (checksum >> 16);
+
+	return ~checksum & 0xffff;
+}
+
 static void qrtr_hello_work(struct work_struct *work)
 {
 	struct sockaddr_qrtr from = {AF_QIPCRTR, 0, QRTR_PORT_CTRL};
@@ -617,6 +654,15 @@ static void qrtr_hello_work(struct work_struct *work)
 	}
 
 	pkt->cmd = cpu_to_le32(QRTR_TYPE_HELLO);
+	/*
+	 * Legacy peers seed the checksum slot with the magic before taking
+	 * the payload sum; without a matching checksum they ignore the
+	 * HELLO outright and never bring the link up, so services on both
+	 * sides stay dark.
+	 */
+	pkt->hello.checksum = cpu_to_le32(QRTR_HELLO_MAGIC);
+	pkt->hello.versions = cpu_to_le32(QRTR_HELLO_VER_BITMASK);
+	pkt->hello.checksum = cpu_to_le32(qrtr_hello_checksum(pkt));
 	from.sq_node = qrtr_local_nid;
 	to.sq_node = node->nid;
 	qrtr_node_enqueue(node, skb, QRTR_TYPE_HELLO, &from, &to);

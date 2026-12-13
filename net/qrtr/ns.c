@@ -5,6 +5,7 @@
  * Copyright (c) 2020, Linaro Ltd.
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/qrtr.h>
 #include <linux/workqueue.h>
@@ -329,7 +330,23 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
 
 static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
 {
-	return announce_servers(sq);
+	unsigned int retries;
+	int ret;
+
+	/*
+	 * The peer can greet us before our own HELLO has cleared transport
+	 * credit negotiation; announcing servers to it then fails with
+	 * -EAGAIN and the dump is lost for good, since it is only ever
+	 * emitted on this handshake. Wait for the link to hello instead of
+	 * dropping our server list.
+	 */
+	ret = announce_servers(sq);
+	for (retries = 0; ret == -EAGAIN && retries < 20; retries++) {
+		msleep(100);
+		ret = announce_servers(sq);
+	}
+
+	return ret;
 }
 
 static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
