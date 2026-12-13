@@ -1,61 +1,201 @@
-/* PBEM00 LPI (LPASS) pin controller, mainline lpi pinctrl form.
- * Pin/function mapping cross-checked against pinctrl-sdm670-lpass-lpi.c:
- * i2s1_clk gpio8, i2s1_ws gpio9, i2s1_data gpio10, mclk0 gpio19,
- * lpi_cdc_rst gpio29 (reset driven as plain gpio via gpiod).
- */
+/* PBEM00 LPASS pins; state selection requires an enabled LPASS clock. */
 &soc {
-	lpi_tlmm: lpi_pinctrl@62b40000 {
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+		lpi_tlmm: pinctrl@62b40000 {
 		compatible = "qcom,sdm670-lpass-lpi-pinctrl";
 		reg = <0x62b40000 0x40000>;
 		gpio-controller;
 		#gpio-cells = <2>;
 		gpio-ranges = <&lpi_tlmm 0 0 32>;
+		clocks = <&q6afecc LPASS_CLK_ID_INT_MCLK_0 1>;
+		clock-names = "mclk";
 
-		sec_mi2s_bclk_active: sec-mi2s-bclk-active {
-			mux {
-				pins = "gpio8";
-				function = "i2s1_clk";
-			};
-			config {
-				pins = "gpio8";
-				drive-strength = <8>;
-			};
+		sec_mi2s_bclk_active: sec-mi2s-bclk-active-state {
+			pins = "gpio8";
+			function = "i2s1_clk";
+			drive-strength = <8>;
+			bias-disable;
+			input-enable;
 		};
 
-		sec_mi2s_ws_active: sec-mi2s-ws-active {
-			mux {
-				pins = "gpio9";
-				function = "i2s1_ws";
-			};
-			config {
-				pins = "gpio9";
-				drive-strength = <8>;
-			};
+		sec_mi2s_ws_active: sec-mi2s-ws-active-state {
+			pins = "gpio9";
+			function = "i2s1_ws";
+			drive-strength = <8>;
+			bias-disable;
+			input-enable;
 		};
 
-		sec_mi2s_sd0_active: sec-mi2s-sd0-active {
-			mux {
-				pins = "gpio10";
-				function = "i2s1_data";
-			};
-			config {
-				pins = "gpio10";
-				drive-strength = <8>;
-			};
+		sec_mi2s_sd0_active: sec-mi2s-sd0-active-state {
+			pins = "gpio10";
+			function = "i2s1_data";
+			drive-strength = <8>;
+			bias-disable;
+			output-low;
 		};
 
-		lpi_mclk0_active: lpi-mclk0-active {
-			mux {
-				pins = "gpio19";
-				function = "mclk0";
-			};
-			config {
-				pins = "gpio19";
+		cdc_pdm_clk_active: cdc-pdm-clk-active-state {
+			pins = "gpio18";
+			function = "slimbus_clk";
+			drive-strength = <4>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_pdm_clk_sleep: cdc-pdm-clk-sleep-state {
+			pins = "gpio18";
+			function = "slimbus_clk";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_pdm_sync_active: cdc-pdm-sync-active-state {
+			pins = "gpio19";
+			function = "pdm_sync";
+			drive-strength = <4>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_pdm_sync_sleep: cdc-pdm-sync-sleep-state {
+			pins = "gpio19";
+			function = "pdm_sync";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_pdm_rx_active: cdc-pdm-rx-active-state {
+			pins = "gpio21", "gpio23", "gpio25";
+			function = "pdm_rx";
+			drive-strength = <4>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_pdm_rx_sleep: cdc-pdm-rx-sleep-state {
+			pins = "gpio21", "gpio23", "gpio25";
+			function = "pdm_rx";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_pdm_tx_active: cdc-pdm-tx-active-state {
+			pins = "gpio20";
+			function = "pdm_tx";
+			drive-strength = <8>;
+			bias-disable;
+			input-enable;
+		};
+
+		cdc_pdm_tx_sleep: cdc-pdm-tx-sleep-state {
+			pins = "gpio20";
+			function = "pdm_tx";
+			drive-strength = <2>;
+			bias-disable;
+			input-enable;
+		};
+
+		cdc_comp_active: cdc-comp-active-state {
+			pins = "gpio22", "gpio24";
+			function = "comp_rx";
+			drive-strength = <4>;
+			bias-disable;
+			input-enable;
+		};
+
+		cdc_comp_sleep: cdc-comp-sleep-state {
+			pins = "gpio22", "gpio24";
+			function = "comp_rx";
+			drive-strength = <2>;
+			bias-disable;
+			input-enable;
+		};
+
+		cdc_dmic_clk1_active: cdc-dmic-clk1-active-state {
+			pins = "gpio26";
+			function = "dmic1_clk";
+			drive-strength = <8>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_dmic_clk1_sleep: cdc-dmic-clk1-sleep-state {
+			pins = "gpio26";
+			function = "dmic1_clk";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+
+		cdc_dmic_data1_active: cdc-dmic-data1-active-state {
+			pins = "gpio27";
+			function = "dmic1_data";
+			drive-strength = <8>;
+			bias-disable;
+			input-enable;
+		};
+
+		cdc_dmic_data1_sleep: cdc-dmic-data1-sleep-state {
+			pins = "gpio27";
+			function = "dmic1_data";
+			drive-strength = <2>;
+			bias-disable;
+			input-enable;
+		};
+
+		audience_dmic_active: audience-dmic-active-state {
+			clk-pins {
+				pins = "gpio28";
+				function = "dmic2_clk";
 				drive-strength = <8>;
 				bias-disable;
-				output-low;
+				output-high;
+			};
+
+			data-pins {
+				pins = "gpio29";
+				function = "dmic2_data";
+				drive-strength = <8>;
+				bias-disable;
+				input-enable;
 			};
 		};
-	};
 
+		audience_dmic_sleep: audience-dmic-sleep-state {
+			pins = "gpio28", "gpio29";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+			input-enable;
+		};
+
+		sec_mi2s_bclk_sleep: sec-mi2s-bclk-sleep-state {
+			pins = "gpio8";
+			function = "i2s1_clk";
+			drive-strength = <2>;
+			bias-disable;
+			input-enable;
+		};
+
+		sec_mi2s_ws_sleep: sec-mi2s-ws-sleep-state {
+			pins = "gpio9";
+			function = "i2s1_ws";
+			drive-strength = <2>;
+			bias-disable;
+			input-enable;
+		};
+
+		sec_mi2s_sd0_sleep: sec-mi2s-sd0-sleep-state {
+			pins = "gpio10";
+			function = "i2s1_data";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+	};
 };

@@ -1,68 +1,23 @@
-/* PBEM00 audio overlay: WCD934x slim device, q6 dai children, sound card.
- * Mainline form: structure in the base dtb, board/sound in the dtbo.
- */
-#include "sdm670-lpi.dtsi"
+/* PBEM00 internal CDC, auxiliary MI2S codecs and Q6 sound card. */
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
-#include <dt-bindings/sound/qcom,wcd934x.h>
+#include "sdm670-lpi.dtsi"
 
+/* PBEM00 uses the internal CDC; the QCA controller is independent. */
 &slim_aud {
-	slim@1 {
-		reg = <1>;
-		#address-cells = <2>;
-		#size-cells = <0>;
-
-		wcd9340_ifd: ifd@0,0 {
-			compatible = "slim217,250";
-			reg = <0 0>;
-		};
-
-		wcd9340: codec@1,0 {
-			compatible = "slim217,250";
-			reg = <1 0>;
-			slim-ifc-dev = <&wcd9340_ifd>;
-
-			#sound-dai-cells = <1>;
-
-			interrupts-extended = <&tlmm 80 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-controller;
-			#interrupt-cells = <1>;
-
-			clock-names = "extclk";
-			clocks = <&clock_rpmh RPMH_LN_BB_CLK2>;
-			#clock-cells = <0>;
-			clock-frequency = <9600000>;
-			clock-output-names = "mclk";
-
-			reset-gpios = <&lpi_tlmm 29 0>;
-
-			vdd-buck-supply = <&pm660l_bob>;
-			vdd-buck-sido-supply = <&pm660l_bob>;
-			vdd-tx-supply = <&pm660l_bob>;
-			vdd-rx-supply = <&pm660l_bob>;
-			vdd-io-supply = <&pm660l_bob>;
-
-			qcom,micbias1-microvolt = <1800000>;
-			qcom,micbias2-microvolt = <1800000>;
-			qcom,micbias3-microvolt = <1800000>;
-			qcom,micbias4-microvolt = <1800000>;
-			qcom,dmic-sample-rate = <4800000>;
-
-			/* mbhc, from CLO hphl-swh/gnd-swh=1 */
-			qcom,hphl-jack-type-normally-closed;
-			qcom,ground-jack-type-normally-closed;
-			qcom,mbhc-headset-vthreshold-microvolt = <2700000>;
-			qcom,mbhc-headphone-vthreshold-microvolt = <2370000>;
-			qcom,mbhc-buttons-vthreshold-microvolt =
-				<75000 150000 237000 450000 500000 500000 500000 500000>;
-
-			pinctrl-names = "default";
-			pinctrl-0 = <&wcd_intr_default>;
-		};
-	};
+	status = "disabled";
 };
 
+&slimbam {
+	status = "disabled";
+};
+
+/* WCN3990 uses its independent NGD and shared SCO/A2DP SLIMbus ports. */
 &slim_qca {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
 	slim@1 {
 		reg = <1>;
 		qcom,ngd-instance = <1>;
@@ -84,29 +39,99 @@
 	};
 };
 
-&q6afedai {
-	dai@18 {
-		reg = <SECONDARY_MI2S_RX>;
-	};
-
-	dai@20 {
-		reg = <TERTIARY_MI2S_RX>;
-	};
-
-	dai@153 {
-		reg = <INT_BT_SCO_RX>;
-	};
-
-	dai@154 {
-		reg = <INT_BT_SCO_TX>;
-	};
-
-	dai@155 {
-		reg = <INT_BT_A2DP_RX>;
+&q6afe {
+	q6afecc: clock-controller {
+		compatible = "qcom,q6afe-clocks";
+		#clock-cells = <2>;
 	};
 };
 
+&pm660l_3 {
+	#address-cells = <2>;
+	#size-cells = <0>;
+
+	analog_codec: codec@0,f000 {
+		compatible = "qcom,pm660l-wcd-analog-codec",
+			     "qcom,pm8953-wcd-analog-codec";
+		reg = <0 0xf000>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "Analog";
+		interrupt-parent = <&spmi_bus>;
+		interrupts = <3 0xf0 0 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf0 1 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf0 2 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf0 3 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf0 4 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf0 5 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf0 6 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf0 7 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf1 0 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf1 1 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf1 2 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf1 3 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf1 4 IRQ_TYPE_EDGE_BOTH>,
+			     <3 0xf1 5 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "cdc_spk_cnp_int", "cdc_spk_clip_int",
+			"cdc_spk_ocp_int", "mbhc_ins_rem_det1",
+			"mbhc_but_rel_det", "mbhc_but_press_det",
+			"mbhc_ins_rem_det", "mbhc_switch_int",
+			"cdc_ear_ocp_int", "cdc_hphr_ocp_int",
+			"cdc_hphl_ocp_det", "cdc_ear_cnp_int",
+			"cdc_hphr_cnp_int", "cdc_hphl_cnp_int";
+		cdc-vdda-cp-supply = <&pm660_s4>;
+		cdc-vdd-pa-supply = <&pm660_s4>;
+		vdd-micbias-supply = <&pm660l_l7>;
+		cdc-vdda18-l10-supply = <&pm660_l10>;
+		cdc-vdd-l1-supply = <&pm660l_l1>;
+		qcom,micbias1-ext-cap;
+		qcom,micbias2-ext-cap;
+		qcom,hphl-jack-type-normally-open;
+		qcom,micbias-lvl = <2700>;
+		qcom,mbhc-vthreshold-low = <60 131 253 425 426>;
+		qcom,mbhc-vthreshold-high = <130 131 253 425 426>;
+	};
+};
+
+&q6afedai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	dai@12 {
+		reg = <SECONDARY_MI2S_RX>;
+		qcom,sd-lines = <0>;
+	};
+
+	dai@14 {
+		reg = <TERTIARY_MI2S_RX>;
+		qcom,sd-lines = <0>;
+	};
+
+	dai@89 {
+		reg = <LPI_MI2S_RX_0>;
+		qcom,sd-lines = <0 1>;
+	};
+
+	dai@8e {
+		reg = <LPI_MI2S_TX_2>;
+		qcom,sd-lines = <0 1>;
+	};
+
+	dai@90 {
+		reg = <LPI_MI2S_TX_3>;
+		qcom,sd-lines = <0 1>;
+	};
+
+	dai@99 { reg = <INT_BT_SCO_RX>; };
+	dai@9a { reg = <INT_BT_SCO_TX>; };
+	dai@9b { reg = <INT_BT_A2DP_RX>; };
+	dai@9c { reg = <SLIMBUS_7_RX>; };
+	dai@9d { reg = <SLIMBUS_7_TX>; };
+};
+
 &q6asmdai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
 	dai@0 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
 	};
@@ -126,17 +151,65 @@
 	};
 };
 
-/ {
-		sound: sound {
-			compatible = "qcom,sdm670-sndcard";
+/* The card sits in a fragment (here the soc one): only fragment children of
+ * an overlay are applied to the base tree, a node placed at the overlay
+ * root itself is dropped. */
+&soc {
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	digital_codec: codec@62ec0000 {
+		compatible = "qcom,sdm660-wcd-digital-codec",
+			     "qcom,msm8916-wcd-digital-codec";
+		reg = <0x62ec0000 0x1000>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "Digital";
+		clocks = <&q6afecc LPASS_CLK_ID_INT_MCLK_0 1>;
+		clock-names = "mclk";
+		pinctrl-names = "cdc-active", "cdc-sleep";
+		pinctrl-0 = <&cdc_pdm_clk_active &cdc_pdm_sync_active
+			     &cdc_pdm_rx_active &cdc_pdm_tx_active &cdc_comp_active
+				     &cdc_dmic_clk1_active &cdc_dmic_data1_active>;
+		pinctrl-1 = <&cdc_pdm_clk_sleep &cdc_pdm_sync_sleep
+			     &cdc_pdm_rx_sleep &cdc_pdm_tx_sleep &cdc_comp_sleep
+				     &cdc_dmic_clk1_sleep &cdc_dmic_data1_sleep>;
+	};
+
+	sound: sound {
+		compatible = "qcom,sdm670-sndcard";
 		model = "PBEM00";
 		status = "okay";
+		aux-devs = <&ia6xx>;
 
-		pinctrl-names = "default";
+		pinctrl-names = "sec-active", "sec-sleep", "ter-active", "ter-sleep";
 		pinctrl-0 = <&sec_mi2s_bclk_active &sec_mi2s_ws_active
-			     &sec_mi2s_sd0_active &lpi_mclk0_active
-			     &ter_mi2s_active &ter_mi2s_sd0_active
-			     &ter_mi2s_sd1_active>;
+			     &sec_mi2s_sd0_active &sec_mi2s_mclk_active>;
+		pinctrl-1 = <&sec_mi2s_bclk_sleep &sec_mi2s_ws_sleep
+			     &sec_mi2s_sd0_sleep &sec_mi2s_mclk_sleep>;
+		pinctrl-2 = <&ter_mi2s_active &ter_mi2s_sd0_active>;
+		pinctrl-3 = <&ter_mi2s_sleep &ter_mi2s_sd0_sleep>;
+
+		audio-routing =
+			"Analog PDM_RX1", "Digital PDM_RX1",
+			"Analog PDM_RX2", "Digital PDM_RX2",
+			"Analog PDM_RX3", "Digital PDM_RX3",
+			"Digital LPASS_PDM_TX", "Analog PDM_TX",
+			"Analog AMIC1", "Int Mic",
+			"Analog AMIC3", "Secondary Mic",
+			"Analog AMIC2", "Headset Mic",
+			"Analog AMIC1", "Analog MIC BIAS External1",
+			"Analog AMIC2", "Analog MIC BIAS External2",
+			"Analog AMIC3", "Analog MIC BIAS External1",
+			"Digital DMIC1 IN", "Digital Mic1",
+			"Digital DMIC2 IN", "Digital Mic2",
+			"Digital DMIC3 IN", "DMIC3 Pin State",
+			"DMIC3 Pin State", "Digital Mic3",
+			"Digital DMIC4 IN", "ADNC SPL Mode",
+			"ADNC SPL Mode", "Digital Mic4",
+			"Earpiece", "Analog EAR",
+			"Speaker", "OUTL",
+			"Headphone Jack", "AK4376 HPL",
+			"Headphone Jack", "AK4376 HPR";
 
 		mm1-dai-link {
 			link-name = "MultiMedia1";
@@ -166,19 +239,25 @@
 			};
 		};
 
-		slimcap-dai-link {
-			link-name = "SLIMBUS_0_TX";
-			cpu {
-				sound-dai = <&q6afedai SLIMBUS_0_TX>;
-			};
+		internal-playback-dai-link {
+			link-name = "LPI_MI2S_RX_0";
+			cpu { sound-dai = <&q6afedai LPI_MI2S_RX_0>; };
+			platform { sound-dai = <&q6routing>; };
+			codec { sound-dai = <&digital_codec 0>, <&analog_codec 0>; };
+		};
 
-			platform {
-				sound-dai = <&q6routing>;
-			};
+		internal-capture-dai-link {
+			link-name = "LPI_MI2S_TX_3";
+			cpu { sound-dai = <&q6afedai LPI_MI2S_TX_3>; };
+			platform { sound-dai = <&q6routing>; };
+			codec { sound-dai = <&digital_codec 1>, <&analog_codec 1>; };
+		};
 
-			codec {
-				sound-dai = <&wcd9340 AIF1_CAP>;
-			};
+		internal-capture2-dai-link {
+			link-name = "LPI_MI2S_TX_2";
+			cpu { sound-dai = <&q6afedai LPI_MI2S_TX_2>; };
+			platform { sound-dai = <&q6routing>; };
+			codec { sound-dai = <&digital_codec 2>; };
 		};
 
 		headphone-dai-link {
@@ -211,52 +290,19 @@
 			};
 		};
 
-		btsco-tx-dai-link {
-			link-name = "INT_BT_SCO_TX";
-			cpu {
-				sound-dai = <&q6afedai INT_BT_SCO_TX>;
-			};
-
-			platform {
-				sound-dai = <&q6routing>;
-			};
-
-			codec {
-				/* btfm_bt_sco_slim_tx */
-				sound-dai = <&btfmslim_codec 1>;
-			};
+		bt-capture-dai-link {
+			link-name = "SLIMBUS_7_TX";
+			cpu { sound-dai = <&q6afedai SLIMBUS_7_TX>; };
+			platform { sound-dai = <&q6routing>; };
+			codec { sound-dai = <&btfmslim_codec 1>; };
 		};
 
-		btsco-rx-dai-link {
-			link-name = "INT_BT_SCO_RX";
-			cpu {
-				sound-dai = <&q6afedai INT_BT_SCO_RX>;
-			};
-
-			platform {
-				sound-dai = <&q6routing>;
-			};
-
-			codec {
-				/* btfm_bt_sco_a2dp_slim_rx */
-				sound-dai = <&btfmslim_codec 2>;
-			};
-		};
-
-		bta2dp-rx-dai-link {
-			link-name = "INT_BT_A2DP_RX";
-			cpu {
-				sound-dai = <&q6afedai INT_BT_A2DP_RX>;
-			};
-
-			platform {
-				sound-dai = <&q6routing>;
-			};
-
-			codec {
-				/* btfm_bt_split_a2dp_slim_rx */
-				sound-dai = <&btfmslim_codec 3>;
-			};
+		bt-playback-dai-link {
+			link-name = "SLIMBUS_7_RX";
+			cpu { sound-dai = <&q6afedai SLIMBUS_7_RX>; };
+			platform { sound-dai = <&q6routing>; };
+			/* This single physical RX carries both SCO and encoded A2DP. */
+			codec { sound-dai = <&btfmslim_codec 2>; };
 		};
 	};
 };

@@ -25,10 +25,17 @@
 #include "sdm670-mtp.dtsi"
 #include "pm660a.dtsi"
 #include "sdm670-audio-overlay.dtsi"
+#include "sdm670-oppo-pbem00-audience.dtsi"
+#include "sdm670-oppo-pbem00-bluetooth.dtsi"
 #include "sdm670-oppo-pbem00-touch.dtsi"
-/* Included after the touch dtsi (clock restore discipline) and before
- * the /{} body so the USB fragment's fixups see the same symbols. */
-#include "sdm670-oppo-pbem00-charging.dtsi"
+/* The charging subtree is deliberately not included here: it lives in the
+ * base (sdm670.dtsi) with its own phandle space. Re-declaring it in plugin
+ * mode merges a second copy of /battery carrying an overlay-local phandle
+ * over the base node, which leaves the base charger's monitored-battery
+ * pointing at a stale phandle (probe fails -EINVAL) and dangles the
+ * charger/typec cross references. The USB fragment's smb2_vbus reference
+ * resolves through the base __symbols__ fixup path like every other
+ * external reference. */
 
 / {
 	model = "Qualcomm Technologies, Inc. SDM670 PM660 + PM660A MTP";

@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* PBEM00 WCN3990 Bluetooth on QUPv3 wrapper 0, SE6 (stock ttyHS0). */
+#include <dt-bindings/interconnect/qcom,sdm670-rpmh.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/* The CLO header capsule uses 88; the native SDM670 GCC provider uses 80. */
+#undef GCC_QUPV3_WRAP0_S6_CLK
+#define GCC_QUPV3_WRAP0_S6_CLK		80
+
+/ {
+	fragment@83 {
+		target-path = "/";
+
+		__overlay__ {
+			wcn3990_pmu: pmu {
+				compatible = "qcom,wcn3990-pmu";
+				/* Stock host policy controls only these three PM660 rails. */
+				qcom,vddio-supply-unmanaged;
+				vddxo-supply = <&pm660_l9>;
+				vddrf-supply = <&pm660_l6>;
+				vddch0-supply = <&pm660_l19>;
+				/* BT-only votes, not global constraints on shared WLAN rails. */
+				qcom,vddxo-voltage-level = <1800000 1900000>;
+				qcom,vddrf-voltage-level = <1304000 1370000>;
+				qcom,vddch0-voltage-level = <3312000 3400000>;
+
+				/* Supply anchors for pwrseq matching, not regulator devices. */
+				regulators {
+					wcn3990_pmu_xo: ldo1 {
+						regulator-name = "wcn3990_pmu_xo";
+					};
+
+					wcn3990_pmu_rf: ldo2 {
+						regulator-name = "wcn3990_pmu_rf";
+					};
+
+					wcn3990_pmu_ch0: ldo3 {
+						regulator-name = "wcn3990_pmu_ch0";
+					};
+				};
+			};
+		};
+	};
+
+	fragment@84 {
+		target = <&qupv3_0>;
+
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+
+			bluetooth_uart: serial@898000 {
+				compatible = "qcom,geni-uart";
+				reg = <0 0x898000 0 0x4000>;
+				clock-names = "se";
+				clocks = <&clock_gcc GCC_QUPV3_WRAP0_S6_CLK>;
+				/* Mainline PDC has two cells: use the unchanged GIC SPI. */
+				interrupts-extended = <&intc GIC_SPI 607 IRQ_TYPE_LEVEL_HIGH>,
+						      <&tlmm 48 IRQ_TYPE_EDGE_FALLING>;
+				pinctrl-names = "default", "sleep";
+				/* CTS/RX no pull, RTS pull-down, TX pull-up; all qup6/2mA. */
+				pinctrl-0 = <&qupv3_se6_ctsrx>, <&qupv3_se6_rts>,
+					    <&qupv3_se6_tx>;
+				pinctrl-1 = <&qupv3_se6_ctsrx>, <&qupv3_se6_rts>,
+					    <&qupv3_se6_tx>;
+				interconnects = <&aggre1_noc MASTER_BLSP_1 0
+						 &config_noc SLAVE_BLSP_1 0>,
+						<&gladiator_noc MASTER_AMPSS_M0 0
+						 &config_noc SLAVE_BLSP_1 0>,
+						<&aggre1_noc MASTER_BLSP_1 0
+						 &mem_noc SLAVE_EBI_CH0 0>;
+				interconnect-names = "qup-core", "qup-config", "qup-memory";
+				status = "okay";
+
+				wcn3990_bt: bluetooth {
+					compatible = "qcom,wcn3990-bt";
+					qcom,vddio-supply-unmanaged;
+					vddxo-supply = <&wcn3990_pmu_xo>;
+					vddrf-supply = <&wcn3990_pmu_rf>;
+					vddch0-supply = <&wcn3990_pmu_ch0>;
+				};
+			};
+		};
+	};
+
+	fragment@85 {
+		target = <&qupv3_se6_4uart>;
+
+		__overlay__ {
+			/* The native wrapper child alone may claim the SE6 registers. */
+			status = "disabled";
+		};
+	};
+
+	fragment@86 {
+		target = <&bluetooth>;
+
+		__overlay__ {
+			/* Retire CLO bluetooth-power; the PMU owns the physical votes. */
+			status = "disabled";
+		};
+	};
+
+	fragment@87 {
+		target-path = "/aliases";
+
+		__overlay__ {
+			hsuart0 = "/soc/qcom,qupv3_0_geni_se@8c0000/serial@898000";
+		};
+	};
+};

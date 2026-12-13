@@ -68,26 +68,9 @@
 		qcom,wrapper-core = <&qupv3_0>;
 	};
 
-	/* I2C */
-	qupv3_se0_i2c: i2c@880000 {
-		compatible = "qcom,i2c-geni";
-		reg = <0x880000 0x4000>;
-		interrupts = <GIC_SPI 601 0>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		clock-names = "se-clk", "m-ahb", "s-ahb";
-		clocks = <&clock_gcc GCC_QUPV3_WRAP0_S0_CLK>,
-			<&clock_gcc GCC_QUPV3_WRAP_0_M_AHB_CLK>,
-			<&clock_gcc GCC_QUPV3_WRAP_0_S_AHB_CLK>;
-		dmas = <&gpi_dma0 0 0 3 64 0>,
-			<&gpi_dma0 1 0 3 64 0>;
-		dma-names = "tx", "rx";
-		pinctrl-names = "default", "sleep";
-		pinctrl-0 = <&qupv3_se0_i2c_active>;
-		pinctrl-1 = <&qupv3_se0_i2c_sleep>;
-		qcom,wrapper-core = <&qupv3_0>;
-		status = "ok";
-	};
+	/* I2C: SE0 (0x880000) is left to the board overlay, which defines the
+	 * audio codec bus on this engine under the BLSP1 wrapper. A flat node
+	 * here would take the same platform device name and block that bus. */
 
 	qupv3_se1_i2c: i2c@884000 {
 		compatible = "qcom,i2c-geni";

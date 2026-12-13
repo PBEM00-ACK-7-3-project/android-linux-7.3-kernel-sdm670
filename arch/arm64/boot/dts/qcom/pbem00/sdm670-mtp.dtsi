@@ -225,6 +225,17 @@
 	};
 };
 
+/* Preserve the audio codec bus number with the board overlay alias. */
+/ {
+	fragment@78 {
+		target-path = "/aliases";
+
+		__overlay__ {
+			i2c2 = <&i2c_audio>;
+		};
+	};
+};
+
 &tlmm {
 	smb_int_default: smb_int_default {
 		mux {

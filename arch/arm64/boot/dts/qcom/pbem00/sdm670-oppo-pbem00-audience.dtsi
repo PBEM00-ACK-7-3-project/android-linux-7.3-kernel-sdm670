@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* PBEM00 Audience IA6xx on QUPv3 wrapper 0, SE7 (stock ttyHS1). */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interconnect/qcom,sdm670-rpmh.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+
+/*
+ * The overlay's CLO header capsule shadows these GCC IDs by +8. Restore
+ * the mainline IDs from include/dt-bindings/clock/qcom,gcc-sdm845.h here,
+ * after the legacy includes, without changing their flat QUP nodes.
+ */
+#undef GCC_QUPV3_WRAP0_S7_CLK
+#define GCC_QUPV3_WRAP0_S7_CLK		82	/* CLO: 90 */
+#undef GCC_QUPV3_WRAP_0_M_AHB_CLK
+#define GCC_QUPV3_WRAP_0_M_AHB_CLK	100	/* CLO: 108 */
+#undef GCC_QUPV3_WRAP_0_S_AHB_CLK
+#define GCC_QUPV3_WRAP_0_S_AHB_CLK	101	/* CLO: 109 */
+
+/ {
+	fragment@80 {
+		target = <&qupv3_0>;
+
+		__overlay__ {
+			/* The wrapper owns the AHB clocks and the SE DMA domain. */
+			compatible = "qcom,geni-se-qup";
+			clock-names = "m-ahb", "s-ahb";
+			clocks = <&clock_gcc GCC_QUPV3_WRAP_0_M_AHB_CLK>,
+				 <&clock_gcc GCC_QUPV3_WRAP_0_S_AHB_CLK>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			/* Identity ranges and IOMMU come from the native MTP wrapper. */
+
+			audience_uart: serial@89c000 {
+				compatible = "qcom,geni-uart";
+				reg = <0 0x89c000 0 0x4000>;
+				clock-names = "se";
+				clocks = <&clock_gcc GCC_QUPV3_WRAP0_S7_CLK>;
+				interrupt-parent = <&intc>;
+				/* The UART has no GPIO96 wake interrupt. */
+				interrupts = <GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH>;
+				pinctrl-names = "default", "sleep";
+				pinctrl-0 = <&qupv3_se7_4uart_tx_active>,
+					    <&qupv3_se7_4uart_rx_active>;
+				pinctrl-1 = <&qupv3_se7_4uart_tx_sleep>,
+					    <&qupv3_se7_4uart_rx_sleep>;
+				interconnects = <&aggre1_noc MASTER_BLSP_1 0
+						 &config_noc SLAVE_BLSP_1 0>,
+						<&gladiator_noc MASTER_AMPSS_M0 0
+						 &config_noc SLAVE_BLSP_1 0>,
+						<&aggre1_noc MASTER_BLSP_1 0
+						 &mem_noc SLAVE_EBI_CH0 0>;
+				interconnect-names = "qup-core", "qup-config",
+						     "qup-memory";
+				status = "okay";
+
+					ia6xx: mcu {
+					compatible = "knowles,ia6xx";
+					firmware-name = "audience/ia6xx/ia6xx-vs-uart.bin",
+							"audience/ia6xx/ia6xx-vs-hw.bin";
+					enable-gpios = <&tlmm 98 GPIO_ACTIVE_HIGH>;
+					interrupt-parent = <&tlmm>;
+					/* The interrupt is asserted low. */
+					interrupts = <97 IRQ_TYPE_LEVEL_LOW>;
+					clocks = <&q6afecc LPASS_CLK_ID_INT_MCLK_0 1>;
+					clock-names = "mclk";
+					pinctrl-names = "pdm-active", "pdm-sleep";
+					pinctrl-0 = <&audience_dmic_active>;
+					pinctrl-1 = <&audience_dmic_sleep>;
+				};
+			};
+		};
+	};
+
+	fragment@81 {
+		target = <&qupv3_se7_4uart>;
+
+		__overlay__ {
+			/* Only the native wrapper child may claim SE7's registers. */
+			status = "disabled";
+		};
+	};
+
+	fragment@82 {
+		target-path = "/aliases";
+
+		__overlay__ {
+			/* OF aliases are final paths, not overlay-local phandles. */
+			hsuart1 = "/soc/qcom,qupv3_0_geni_se@8c0000/serial@89c000";
+		};
+	};
+};

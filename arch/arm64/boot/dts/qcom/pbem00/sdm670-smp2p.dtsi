@@ -13,13 +13,8 @@
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 
 &soc {
-	/* APCS outbound doorbell register (0x1799000c) exposed as a syscon so
-	 * the smp2p devices can kick the remote processors via qcom,ipc. */
-	apcs_glb: syscon@17990000 {
-		compatible = "syscon";
-		reg = <0x17990000 0x1000>;
-	};
-
+	/* APCS outbound doorbell register (0x1799000c), one channel per remote
+	 * subsystem; kicked by the smp2p, aoss-qmp and glink mailbox clients. */
 	apss_shared: mailbox@17990000 {
 		compatible = "qcom,sdm845-apss-shared";
 		reg = <0x17990000 0x1000>;
@@ -27,14 +22,16 @@
 	};
 
 	/* Mainline qcom,smp2p binding. The CLO msm_smp2p form (reg +
-	 * qcom,irq-bitmask) has no 7.3 driver; doorbell bits and GIC lines
-	 * are carried over from the CLO nodes, smem item ids follow the
-	 * SMEM_SMP2P_*_BASE + pid layout shared across this SoC family. */
+	 * qcom,irq-bitmask) has no 7.3 driver; doorbell channels and GIC lines
+	 * are carried over from the CLO nodes (channel = irq-bitmask bit),
+	 * smem item ids follow the SMEM_SMP2P_*_BASE + pid layout shared across
+	 * this SoC family. */
 	smp2p_modem: smp2p-modem {
 		compatible = "qcom,smp2p";
 		qcom,smem = <435>, <428>;
 		interrupts = <GIC_SPI 451 IRQ_TYPE_EDGE_RISING>;
-		qcom,ipc = <&apcs_glb 0xc 14>;
+		mboxes = <&apss_shared 14>;
+		mbox-names = "master";
 		qcom,local-pid = <0>;
 		qcom,remote-pid = <1>;
 
@@ -54,7 +51,8 @@
 		compatible = "qcom,smp2p";
 		qcom,smem = <443>, <429>;
 		interrupts = <GIC_SPI 172 IRQ_TYPE_EDGE_RISING>;
-		qcom,ipc = <&apcs_glb 0xc 26>;
+		mboxes = <&apss_shared 26>;
+		mbox-names = "master";
 		qcom,local-pid = <0>;
 		qcom,remote-pid = <2>;
 
@@ -74,7 +72,8 @@
 		compatible = "qcom,smp2p";
 		qcom,smem = <94>, <432>;
 		interrupts = <GIC_SPI 576 IRQ_TYPE_EDGE_RISING>;
-		qcom,ipc = <&apcs_glb 0xc 6>;
+		mboxes = <&apss_shared 6>;
+		mbox-names = "master";
 		qcom,local-pid = <0>;
 		qcom,remote-pid = <5>;
 

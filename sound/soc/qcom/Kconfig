@@ -202,7 +202,8 @@ config SND_SOC_SDM670
 	select SND_SOC_QCOM_COMMON
 	help
 	  This is the ASoC machine driver for the OPPO PBEM00 (R17, SDM670)
-	  board: ADSP q6 FE/BE links, WCD934x capture, AK4376/TFA9894 MI2S.
+	  board: ADSP q6 FE/BE links, PM660L internal CDC/MI2S audio,
+	  AK4376 and TFA9894 auxiliary MI2S paths.
 
 config SND_SOC_SC8280XP
 	tristate "SoC Machine driver for SC8280XP boards"

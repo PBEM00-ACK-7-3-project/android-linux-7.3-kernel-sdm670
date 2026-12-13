@@ -186,10 +186,15 @@
 		};
 	};
 
+	/* Disabled: this node's 0xc300000 window overlaps the AOSS QMP
+	 * mailbox region claimed by the adsp load-state voter; both drivers
+	 * are built in and the first probe wins the region. Upstream keeps
+	 * rpm stats in imem ("qcom,rpmh-stats"), not in the AOSS block. */
 	qcom,rpm-stats@c300000 {
 		compatible = "qcom,rpm-stats";
 		reg = <0xc300000 0x1000>, <0xc3f0004 0x4>;
 		reg-names = "phys_addr_base", "offset_addr";
+		status = "disabled";
 	};
 
 	qcom,rpmh-master-stats@b221200 {
