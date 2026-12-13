@@ -186,6 +186,11 @@ struct glink_channel {
 
 	struct completion open_ack;
 	struct completion open_req;
+	bool open_acked;
+	bool intents_announced;
+	bool reverse_opened;
+	struct mutex open_lock;
+	struct delayed_work open_work;
 
 	struct mutex intent_req_lock;
 	int intent_req_result;
@@ -221,6 +226,9 @@ static const struct rpmsg_endpoint_ops glink_endpoint_ops;
 #define NATIVE_CTS_SIG			BIT(30)
 
 static void qcom_glink_rx_done_work(struct work_struct *work);
+static void qcom_glink_open_dance_work(struct work_struct *work);
+static struct device_node *qcom_glink_match_channel(struct device_node *node,
+						  const char *channel);
 
 static struct glink_channel *qcom_glink_alloc_channel(struct qcom_glink *glink,
 						      const char *name)
@@ -235,6 +243,7 @@ static struct glink_channel *qcom_glink_alloc_channel(struct qcom_glink *glink,
 	spin_lock_init(&channel->recv_lock);
 	spin_lock_init(&channel->intent_lock);
 	mutex_init(&channel->intent_req_lock);
+	mutex_init(&channel->open_lock);
 
 	channel->glink = glink;
 	channel->name = kstrdup(name, GFP_KERNEL);
@@ -249,6 +258,7 @@ static struct glink_channel *qcom_glink_alloc_channel(struct qcom_glink *glink,
 
 	INIT_LIST_HEAD(&channel->done_intents);
 	INIT_WORK(&channel->intent_work, qcom_glink_rx_done_work);
+	INIT_DELAYED_WORK(&channel->open_work, qcom_glink_open_dance_work);
 
 	idr_init(&channel->liids);
 	idr_init(&channel->riids);
@@ -268,6 +278,7 @@ static void qcom_glink_channel_release(struct kref *ref)
 
 	/* cancel pending rx_done work */
 	cancel_work_sync(&channel->intent_work);
+	cancel_delayed_work_sync(&channel->open_work);
 
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	/* Free all non-reuse intents pending rx_done work */
@@ -426,6 +437,15 @@ static void qcom_glink_send_open_ack(struct qcom_glink *glink,
 {
 	struct glink_msg msg;
 
+	/*
+	 * One acknowledgement per channel lifetime: the remote-initiated
+	 * path acks as soon as the channel exists, so a later local
+	 * attachment must not repeat it.
+	 */
+	if (channel->open_acked)
+		return;
+	channel->open_acked = true;
+
 	msg.cmd = cpu_to_le16(GLINK_CMD_OPEN_ACK);
 	msg.param1 = cpu_to_le16(channel->rcid);
 	msg.param2 = cpu_to_le32(0);
@@ -488,11 +508,20 @@ static int qcom_glink_send_open_req(struct qcom_glink *glink,
 
 	kref_get(&channel->refcount);
 
+	/*
+	 * The open request runs from probe context, and a failed probe is
+	 * never retried by the rpmsg core, so an atomic allocation here
+	 * turns one transient allocation failure into a permanently dead
+	 * channel. Preload the radix tree nodes with sleepable allocations
+	 * before taking the lock instead.
+	 */
+	idr_preload(GFP_KERNEL);
 	spin_lock_irqsave(&glink->idr_lock, flags);
 	ret = idr_alloc_cyclic(&glink->lcids, channel,
 			       RPM_GLINK_CID_MIN, RPM_GLINK_CID_MAX,
-			       GFP_ATOMIC);
+			       GFP_NOWAIT);
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
+	idr_preload_end();
 	if (ret < 0)
 		return ret;
 
@@ -1284,38 +1313,6 @@ release_channel:
 	return ERR_PTR(-ETIMEDOUT);
 }
 
-/* Remote initiated rpmsg_create_ept */
-static int qcom_glink_create_remote(struct qcom_glink *glink,
-				    struct glink_channel *channel)
-{
-	int ret;
-
-	qcom_glink_send_open_ack(glink, channel);
-
-	ret = qcom_glink_send_open_req(glink, channel);
-	if (ret)
-		goto close_link;
-
-	ret = wait_for_completion_timeout(&channel->open_ack, 5 * HZ);
-	if (!ret) {
-		ret = -ETIMEDOUT;
-		goto close_link;
-	}
-
-	return 0;
-
-close_link:
-	/*
-	 * Send a close request to "undo" our open-ack. The close-ack will
-	 * release qcom_glink_send_open_req() reference and the last reference
-	 * will be relesed after receiving remote_close or transport unregister
-	 * by calling qcom_glink_native_remove().
-	 */
-	qcom_glink_send_close_req(glink, channel);
-
-	return ret;
-}
-
 static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 						    rpmsg_rx_cb_t cb,
 						    void *priv,
@@ -1328,7 +1325,6 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 	struct rpmsg_endpoint *ept;
 	const char *name = chinfo.name;
 	int cid;
-	int ret;
 	unsigned long flags;
 
 	spin_lock_irqsave(&glink->idr_lock, flags);
@@ -1342,10 +1338,10 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 		channel = qcom_glink_create_local(glink, name);
 		if (IS_ERR(channel))
 			return NULL;
-	} else {
-		ret = qcom_glink_create_remote(glink, channel);
-		if (ret)
-			return NULL;
+	} else if (!wait_for_completion_timeout(&channel->open_ack, 5 * HZ)) {
+		dev_err(glink->dev, "endpoint open timeout channel=%s\n",
+			channel->name);
+		return NULL;
 	}
 
 	ept = &channel->ept;
@@ -1357,10 +1353,9 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 	return ept;
 }
 
-static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
+static void qcom_glink_advertise_base_intents(struct glink_channel *channel,
+					      struct device_node *np)
 {
-	struct glink_channel *channel = to_glink_channel(rpdev->ept);
-	struct device_node *np = rpdev->dev.of_node;
 	struct qcom_glink *glink = channel->glink;
 	struct glink_core_rx_intent *intent;
 	const struct property *prop = NULL;
@@ -1370,13 +1365,16 @@ static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
 	__be32 *val = defaults;
 	int size;
 
-	if (glink->intentless || !completion_done(&channel->open_ack))
-		return 0;
+	mutex_lock(&channel->open_lock);
+	if (channel->intents_announced || glink->intentless)
+		goto unlock;
 
-	prop = of_find_property(np, "qcom,intents", NULL);
-	if (prop) {
-		val = prop->value;
-		num_groups = prop->length / sizeof(u32) / 2;
+	if (np) {
+		prop = of_find_property(np, "qcom,intents", NULL);
+		if (prop) {
+			val = prop->value;
+			num_groups = prop->length / sizeof(u32) / 2;
+		}
 	}
 
 	/* Channel is now open, advertise base set of intents */
@@ -1392,7 +1390,52 @@ static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
 			qcom_glink_advertise_intent(glink, channel, intent);
 		}
 	}
+
+	channel->intents_announced = true;
+unlock:
+	mutex_unlock(&channel->open_lock);
+}
+
+static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
+{
+	struct glink_channel *channel = to_glink_channel(rpdev->ept);
+
+	if (!completion_done(&channel->open_ack))
+		return 0;
+
+	qcom_glink_advertise_base_intents(channel, rpdev->dev.of_node);
 	return 0;
+}
+
+/* Keep the reverse open independent of synchronous client probing. */
+static void qcom_glink_open_dance_work(struct work_struct *work)
+{
+	struct glink_channel *channel = container_of(work,
+					struct glink_channel, open_work.work);
+	struct qcom_glink *glink = channel->glink;
+	struct device_node *node;
+	int ret;
+
+	if (!channel->reverse_opened) {
+		ret = qcom_glink_send_open_req(glink, channel);
+		if (ret) {
+			dev_err(glink->dev, "reverse open channel=%s rc=%d\n",
+				channel->name, ret);
+			/* send_open_req() holds a reference even on failure. */
+			kref_put(&channel->refcount, qcom_glink_channel_release);
+			return;
+		}
+		channel->reverse_opened = true;
+	}
+	if (!wait_for_completion_timeout(&channel->open_ack, 5 * HZ)) {
+		dev_err(glink->dev, "open timeout channel=%s lcid=%u rcid=%u\n",
+			channel->name, channel->lcid, channel->rcid);
+		return;
+	}
+
+	node = qcom_glink_match_channel(glink->dev->of_node, channel->name);
+	qcom_glink_advertise_base_intents(channel, node);
+	of_node_put(node);
 }
 
 static void qcom_glink_remove_rpmsg_device(struct qcom_glink *glink, struct glink_channel *channel)
@@ -1457,7 +1500,11 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 				 glink->abort_tx,
 				 10 * HZ);
 	if (!ret) {
-		dev_err(glink->dev, "intent request timed out\n");
+		dev_err(glink->dev,
+			"intent timeout channel=%s size=%zu open=%u result=%d received=%u\n",
+			channel->name, size, completion_done(&channel->open_ack),
+			READ_ONCE(channel->intent_req_result),
+			READ_ONCE(channel->intent_received));
 		ret = -ETIMEDOUT;
 	} else if (glink->abort_tx) {
 		ret = -ECANCELED;
@@ -1486,6 +1533,16 @@ static int __qcom_glink_send(struct glink_channel *channel,
 	unsigned long flags;
 	int chunk_size = len;
 	size_t offset = 0;
+
+	/* Remote-initiated endpoints may be bound before the reverse open. */
+	if (!completion_done(&channel->open_ack)) {
+		if (!wait)
+			return -EAGAIN;
+		if (!wait_for_completion_timeout(&channel->open_ack, 5 * HZ))
+			return -ETIMEDOUT;
+	}
+	if (READ_ONCE(glink->abort_tx))
+		return -ECANCELED;
 
 	if (!glink->intentless) {
 		while (!intent) {
@@ -1655,15 +1712,19 @@ static int qcom_glink_rx_open(struct qcom_glink *glink, unsigned int rcid,
 
 	trace_qcom_glink_cmd_open_rx(glink->label, name, channel->lcid, rcid);
 
+	/* Same sleepable-allocation reasoning as the lcid path above. */
+	idr_preload(GFP_KERNEL);
 	spin_lock_irqsave(&glink->idr_lock, flags);
-	ret = idr_alloc(&glink->rcids, channel, rcid, rcid + 1, GFP_ATOMIC);
+	ret = idr_alloc(&glink->rcids, channel, rcid, rcid + 1, GFP_NOWAIT);
 	if (ret < 0) {
 		dev_err(glink->dev, "Unable to insert channel into rcid list\n");
 		spin_unlock_irqrestore(&glink->idr_lock, flags);
+		idr_preload_end();
 		goto free_channel;
 	}
 	channel->rcid = ret;
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
+	idr_preload_end();
 
 	complete_all(&channel->open_req);
 
@@ -1685,9 +1746,21 @@ static int qcom_glink_rx_open(struct qcom_glink *glink, unsigned int rcid,
 		rpdev->dev.parent = glink->dev;
 		rpdev->dev.release = qcom_glink_rpdev_release;
 
+		/*
+		 * A client probe can synchronously send data. Complete the
+		 * transport handshake independently before it waits for intents.
+		 * Keep the existing reverse-open settling delay.
+		 */
+		qcom_glink_send_open_ack(glink, channel);
+		schedule_delayed_work(&channel->open_work,
+				      msecs_to_jiffies(250));
 		ret = rpmsg_register_device(rpdev);
-		if (ret)
+		if (ret) {
+			cancel_delayed_work_sync(&channel->open_work);
+			if (channel->lcid)
+				qcom_glink_send_close_req(glink, channel);
 			goto rcid_remove;
+		}
 
 		channel->rpdev = rpdev;
 	}
@@ -1721,7 +1794,8 @@ static void qcom_glink_rx_close(struct qcom_glink *glink, unsigned int rcid)
 	if (WARN(!channel, "close request on unknown channel\n"))
 		return;
 
-	/* cancel pending rx_done work */
+	/* Stop the handshake before removing the client and its channel. */
+	cancel_delayed_work_sync(&channel->open_work);
 	cancel_work_sync(&channel->intent_work);
 
 	qcom_glink_remove_rpmsg_device(glink, channel);
@@ -1754,6 +1828,10 @@ static void qcom_glink_rx_close_ack(struct qcom_glink *glink, unsigned int lcid)
 		return;
 	}
 
+	spin_unlock_irqrestore(&glink->idr_lock, flags);
+	cancel_delayed_work_sync(&channel->open_work);
+
+	spin_lock_irqsave(&glink->idr_lock, flags);
 	idr_remove(&glink->lcids, channel->lcid);
 	channel->lcid = 0;
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
@@ -1964,6 +2042,9 @@ void qcom_glink_native_remove(struct qcom_glink *glink)
 	idr_for_each_entry(&glink->lcids, channel, cid)
 		qcom_glink_intent_req_abort(channel);
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
+
+	idr_for_each_entry(&glink->rcids, channel, cid)
+		cancel_delayed_work_sync(&channel->open_work);
 
 	ret = device_for_each_child(glink->dev, NULL, qcom_glink_remove_device);
 	if (ret)

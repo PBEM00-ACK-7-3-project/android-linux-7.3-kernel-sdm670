@@ -161,9 +161,13 @@ static void apr_dev_release(struct device *dev)
 static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 				  int len, void *priv, u32 addr)
 {
-	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
+	/* Paired with publication after RX initialization in apr_probe(). */
+	struct packet_router *apr = smp_load_acquire(&rpdev->dev.driver_data);
 	struct apr_rx_buf *abuf;
 	unsigned long flags;
+
+	if (!apr)
+		return -EAGAIN;
 
 	if (len <= APR_HDR_SIZE) {
 		dev_err(apr->dev, "APR: Improper apr pkt received:%p %d\n",
@@ -614,7 +618,6 @@ static int apr_probe(struct rpmsg_device *rpdev)
 		return ret;
 	}
 
-	dev_set_drvdata(dev, apr);
 	apr->ch = rpdev->ept;
 	apr->dev = dev;
 	apr->rxwq = create_singlethread_workqueue("qcom_apr_rx");
@@ -636,6 +639,8 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	spin_lock_init(&apr->svcs_lock);
 	idr_init(&apr->svcs_idr);
 
+	/* The transport can deliver packets before child service probing. */
+	smp_store_release(&dev->driver_data, apr);
 	ret = of_apr_add_pd_lookups(dev);
 	if (ret)
 		goto handle_release;
@@ -645,6 +650,8 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	return 0;
 
 handle_release:
+	/* Stop publishing the receive context before tearing down its queues. */
+	smp_store_release(&dev->driver_data, NULL);
 	pdr_handle_release(apr->pdr);
 destroy_wq:
 	destroy_workqueue(apr->rxwq);
