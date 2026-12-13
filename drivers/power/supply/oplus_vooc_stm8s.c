@@ -818,3 +818,4 @@ module_i2c_driver(vooc_stm8s_driver);
 
 MODULE_DESCRIPTION("OPPO VOOC STM8S fast-charge MCU driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
