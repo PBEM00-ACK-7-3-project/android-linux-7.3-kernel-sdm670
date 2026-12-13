@@ -30,6 +30,15 @@ properties:
   vddio-supply:
     description: VDD_IO supply regulator handle
 
+  qcom,vddio-supply-unmanaged:
+    type: boolean
+    description:
+      The host does not manage the WCN3990 VDD_IO supply. This is not an
+      assertion about its physical connection or power state. Omit
+      vddio-supply and set the same property on the qcom,wcn3990-pmu supplying
+      the XO, RF and chain 0 anchors. The power sequencer owns those inputs;
+      the Bluetooth driver must not acquire these anchors as regulators.
+
   vddrf-supply:
     description: VDD_RF supply regulator handle
 
@@ -39,7 +48,6 @@ properties:
 required:
   - compatible
   - vddch0-supply
-  - vddio-supply
   - vddrf-supply
   - vddxo-supply
 
@@ -47,6 +55,17 @@ allOf:
   - $ref: bluetooth-controller.yaml#
   - $ref: qcom,bluetooth-common.yaml
   - $ref: /schemas/serial/serial-peripheral-props.yaml#
+  - if:
+      required:
+        - qcom,vddio-supply-unmanaged
+    then:
+      properties:
+        compatible:
+          const: qcom,wcn3990-bt
+        vddio-supply: false
+    else:
+      required:
+        - vddio-supply
 
 unevaluatedProperties: false
 

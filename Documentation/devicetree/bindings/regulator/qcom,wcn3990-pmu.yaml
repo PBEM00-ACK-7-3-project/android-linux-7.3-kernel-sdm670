@@ -26,6 +26,48 @@ properties:
   vddio-supply:
     description: VDD_IO supply regulator handle
 
+  qcom,vddio-supply-unmanaged:
+    type: boolean
+    description:
+      The host does not manage the WCN3990 VDD_IO supply. This describes host
+      ownership only, not a physical connection or an always-on supply. Omit
+      vddio-supply and the IO output anchor, and set the same property on the
+      Bluetooth consumer. The XO, RF and chain 0 inputs remain host-managed.
+
+  qcom,vddxo-voltage-level:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    items:
+      minimum: 1
+      maximum: 2147483647
+    description:
+      Minimum and maximum acceptable VDD_XTAL input voltage in microvolts while
+      the Bluetooth target is enabled. This per-consumer vote is released when
+      Bluetooth is disabled, independently of the WLAN target.
+
+  qcom,vddrf-voltage-level:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    items:
+      minimum: 1
+      maximum: 2147483647
+    description:
+      Minimum and maximum acceptable VDD_RF input voltage in microvolts while
+      the Bluetooth target is enabled, released when Bluetooth is disabled.
+
+  qcom,vddch0-voltage-level:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    items:
+      minimum: 1
+      maximum: 2147483647
+    description:
+      Minimum and maximum acceptable chain 0 input voltage in microvolts while
+      the Bluetooth target is enabled, released when Bluetooth is disabled.
+
   vddxo-supply:
     description: VDD_XTAL supply regulator handle
 
@@ -49,7 +91,9 @@ properties:
   regulators:
     type: object
     description:
-      LDO outputs of the PMU
+      LDO output nodes are conceptual supply anchors used to associate WLAN
+      and Bluetooth consumers with the power sequencer, not standalone Linux
+      regulator providers. ldo0 is IO, ldo1 is XO, ldo2 is RF and ldo3 is chain 0.
 
     patternProperties:
       "^ldo[0-9]$":
@@ -62,10 +106,38 @@ properties:
 required:
   - compatible
   - regulators
-  - vddio-supply
   - vddxo-supply
   - vddrf-supply
   - vddch0-supply
+
+allOf:
+  - if:
+      required:
+        - qcom,vddio-supply-unmanaged
+    then:
+      properties:
+        compatible:
+          const: qcom,wcn3990-pmu
+        vddio-supply: false
+        regulators:
+          properties:
+            ldo0: false
+    else:
+      required:
+        - vddio-supply
+  - if:
+      properties:
+        compatible:
+          enum:
+            - qcom,wcn3950-pmu
+            - qcom,wcn3988-pmu
+            - qcom,wcn3991-pmu
+            - qcom,wcn3998-pmu
+    then:
+      properties:
+        qcom,vddxo-voltage-level: false
+        qcom,vddrf-voltage-level: false
+        qcom,vddch0-voltage-level: false
 
 additionalProperties: false
 

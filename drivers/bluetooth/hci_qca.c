@@ -234,7 +234,7 @@ struct qca_serdev {
 
 static int qca_regulator_enable(struct qca_serdev *qcadev);
 static void qca_regulator_disable(struct qca_serdev *qcadev);
-static void qca_power_off(struct hci_uart *hu);
+static int qca_power_off(struct hci_uart *hu);
 static void qca_controller_memdump(struct work_struct *work);
 static void qca_dmp_hdr(struct hci_dev *hdev, struct sk_buff *skb);
 
@@ -717,12 +717,13 @@ static int qca_flush(struct hci_uart *hu)
 static int qca_close(struct hci_uart *hu)
 {
 	struct qca_data *qca = hu->priv;
+	int ret = 0;
 
 	BT_DBG("hu %p qca close", hu);
 
 	/* BT core skips qca_hci_shutdown() which calls qca_power_off() on rmmod */
 	if (!test_bit(QCA_BT_OFF, &qca->flags))
-		qca_power_off(hu);
+		ret = qca_power_off(hu);
 
 	serial_clock_vote(HCI_IBS_VOTE_STATS_UPDATE, hu);
 
@@ -746,7 +747,7 @@ static int qca_close(struct hci_uart *hu)
 
 	kfree(qca);
 
-	return 0;
+	return ret;
 }
 
 /* Called upon a wake-up-indication from the device.
@@ -1917,7 +1918,7 @@ static int qca_setup(struct hci_uart *hu)
 	enum qca_btsoc_type soc_type = qca_soc_type(hu);
 	const char *firmware_name = qca_get_firmware_name(hu);
 	const char *rampatch_name = qca_get_rampatch_name(hu);
-	int ret;
+	int ret, power_off_ret;
 	struct qca_btsoc_version ver;
 	struct qca_serdev *qcadev = NULL;
 	const char *soc_name;
@@ -2055,7 +2056,9 @@ retry:
 
 out:
 	if (ret) {
-		qca_power_off(hu);
+		power_off_ret = qca_power_off(hu);
+		if (power_off_ret)
+			return power_off_ret;
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
@@ -2219,7 +2222,7 @@ static const struct qca_device_data qca_soc_data_wcn7850 __maybe_unused = {
 			QCA_CAP_HFP_HW_OFFLOAD,
 };
 
-static void qca_power_off(struct hci_uart *hu)
+static int qca_power_off(struct hci_uart *hu)
 {
 	struct qca_serdev *qcadev;
 	struct qca_data *qca = hu->priv;
@@ -2227,6 +2230,7 @@ static void qca_power_off(struct hci_uart *hu)
 	enum qca_btsoc_type soc_type = qca_soc_type(hu);
 	bool sw_ctrl_state;
 	struct qca_power *power;
+	int ret;
 
 	/* From this point we go into power off state. But serial port may
 	 * still be open, stop queueing the IBS data and flush all the buffered
@@ -2241,7 +2245,7 @@ static void qca_power_off(struct hci_uart *hu)
 	 * and don't need additional action in driver for power down
 	 */
 	if (!hu->serdev)
-		return;
+		return 0;
 
 	qcadev = serdev_device_get_drvdata(hu->serdev);
 	power = qcadev->bt_power;
@@ -2265,10 +2269,14 @@ static void qca_power_off(struct hci_uart *hu)
 	}
 
 	if (power && power->pwrseq) {
-		pwrseq_disable(power->pwrseq);
+		ret = pwrseq_disable(power->pwrseq);
+		if (ret) {
+			bt_dev_err(hu->hdev, "Failed to power off Bluetooth: %d", ret);
+			return ret;
+		}
 		set_bit(QCA_BT_OFF, &qca->flags);
-		return;
-        }
+		return 0;
+	}
 
 	switch (soc_type) {
 	case QCA_WCN3988:
@@ -2294,6 +2302,8 @@ static void qca_power_off(struct hci_uart *hu)
 	}
 
 	set_bit(QCA_BT_OFF, &qca->flags);
+
+	return 0;
 }
 
 static int qca_hci_shutdown(struct hci_dev *hdev)
@@ -2315,8 +2325,7 @@ static int qca_hci_shutdown(struct hci_dev *hdev)
 		usleep_range(8000, 10000);
 	}
 
-	qca_power_off(hu);
-	return 0;
+	return qca_power_off(hu);
 }
 
 static int qca_regulator_enable(struct qca_serdev *qcadev)
@@ -2395,17 +2404,106 @@ static int qca_init_regulators(struct qca_power *qca,
 	return 0;
 }
 
+/* Supply nodes below a PMU's regulators node are pwrseq anchors, not rdevs. */
+static struct device_node *qca_supply_pmu(struct device_node *node,
+					  const char *supply)
+{
+	static const struct of_device_id pmus[] = {
+		{ .compatible = "qcom,wcn3950-pmu" },
+		{ .compatible = "qcom,wcn3988-pmu" },
+		{ .compatible = "qcom,wcn3990-pmu" },
+		{ .compatible = "qcom,wcn3991-pmu" },
+		{ .compatible = "qcom,wcn3998-pmu" },
+		{ .compatible = "qcom,qca6390-pmu" },
+		{ .compatible = "qcom,wcn6750-pmu" },
+		{ .compatible = "qcom,wcn6855-pmu" },
+		{ .compatible = "qcom,wcn7850-pmu" },
+		{ }
+	};
+	struct device_node *reg __free(device_node) =
+		of_parse_phandle(node, supply, 0);
+	struct device_node *pmu;
+
+	if (!reg || !reg->parent || !of_node_name_eq(reg->parent, "regulators"))
+		return NULL;
+
+	pmu = reg->parent->parent;
+	if (!pmu || !of_match_node(pmus, pmu))
+		return NULL;
+
+	return of_node_get(pmu);
+}
+
+static bool qca_supply_from_pmu(struct device_node *node, const char *supply,
+				struct device_node *pmu)
+{
+	struct device_node *supplier __free(device_node) = qca_supply_pmu(node, supply);
+
+	return supplier == pmu;
+}
+
+/* 1 means an explicit PMU route, 0 retains the non-PMU legacy path. */
+static int qca_pwrseq_route(struct device *dev)
+{
+	struct device_node *node = dev_of_node(dev);
+	struct device_node *io __free(device_node) = qca_supply_pmu(node, "vddio-supply");
+	struct device_node *xo __free(device_node) = qca_supply_pmu(node, "vddxo-supply");
+	struct device_node *pmu = io ? io : xo;
+	bool unmanaged = device_property_read_bool(dev, "qcom,vddio-supply-unmanaged");
+	bool pmu_unmanaged;
+
+	if (unmanaged &&
+	    (!of_device_is_compatible(node, "qcom,wcn3990-bt") ||
+	     of_property_count_strings(node, "compatible") != 1 ||
+	     device_property_present(dev, "vddio-supply")))
+		return dev_err_probe(dev, -EINVAL, "Invalid unmanaged VDDIO policy\n");
+
+	if (!pmu)
+		return unmanaged ? dev_err_probe(dev, -EINVAL,
+						 "Unmanaged VDDIO requires a WCN3990 PMU\n") : 0;
+
+	pmu_unmanaged = of_property_read_bool(pmu, "qcom,vddio-supply-unmanaged");
+	if (unmanaged != pmu_unmanaged ||
+	    (unmanaged &&
+	     (!of_device_is_compatible(pmu, "qcom,wcn3990-pmu") ||
+	      of_property_count_strings(pmu, "compatible") != 1 ||
+	      of_property_present(pmu, "vddio-supply"))))
+		return dev_err_probe(dev, -EINVAL, "Bluetooth and PMU VDDIO policies disagree\n");
+
+	/* These three input/output names belong to the WCN3990 PMU family. */
+	if (of_device_is_compatible(pmu, "qcom,wcn3950-pmu") ||
+	    of_device_is_compatible(pmu, "qcom,wcn3988-pmu") ||
+	    of_device_is_compatible(pmu, "qcom,wcn3990-pmu") ||
+	    of_device_is_compatible(pmu, "qcom,wcn3991-pmu") ||
+	    of_device_is_compatible(pmu, "qcom,wcn3998-pmu")) {
+		if (!qca_supply_from_pmu(node, "vddxo-supply", pmu) ||
+		    !qca_supply_from_pmu(node, "vddrf-supply", pmu) ||
+		    !qca_supply_from_pmu(node, "vddch0-supply", pmu) ||
+		    (!unmanaged && !qca_supply_from_pmu(node, "vddio-supply", pmu)) ||
+		    (of_property_present(node, "vddch1-supply") &&
+		     !qca_supply_from_pmu(node, "vddch1-supply", pmu)))
+			return dev_err_probe(dev, -EINVAL,
+					     "Bluetooth supplies must use the same PMU\n");
+	}
+
+	return 1;
+}
+
 static int qca_serdev_probe(struct serdev_device *serdev)
 {
 	struct qca_serdev *qcadev;
 	struct hci_dev *hdev;
 	const struct qca_device_data *data;
-	int err;
+	int err, pwrseq_route;
 	bool power_ctrl_enabled = true;
 
 	qcadev = devm_kzalloc(&serdev->dev, sizeof(*qcadev), GFP_KERNEL);
 	if (!qcadev)
 		return -ENOMEM;
+
+	pwrseq_route = qca_pwrseq_route(&serdev->dev);
+	if (pwrseq_route < 0)
+		return pwrseq_route;
 
 	qcadev->serdev_hu.serdev = serdev;
 	data = device_get_match_data(&serdev->dev);
@@ -2454,13 +2552,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	case QCA_WCN6750:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
-		if (!device_property_present(&serdev->dev, "enable-gpios")) {
-			/*
-			 * Backward compatibility with old DT sources. If the
-			 * node doesn't have the 'enable-gpios' property then
-			 * let's use the power sequencer. Otherwise, let's
-			 * drive everything ourselves.
-			 */
+		if (pwrseq_route || !device_property_present(&serdev->dev, "enable-gpios")) {
+			/* Explicit PMU anchors must never reach regulator fallback. */
 			qcadev->bt_power->pwrseq = devm_pwrseq_get(&serdev->dev,
 								   "bluetooth");
 
@@ -2470,10 +2563,15 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 			 * through the power sequence. In such cases, fall through
 			 * to follow the legacy flow.
 			 */
-			if (IS_ERR(qcadev->bt_power->pwrseq))
+			if (IS_ERR(qcadev->bt_power->pwrseq)) {
+				if (pwrseq_route)
+					return dev_err_probe(&serdev->dev,
+							     PTR_ERR(qcadev->bt_power->pwrseq),
+							     "Failed to get Bluetooth power sequencer\n");
 				qcadev->bt_power->pwrseq = NULL;
-			else
+			} else {
 				break;
+			}
 		}
 
 		qcadev->bt_power->dev = &serdev->dev;

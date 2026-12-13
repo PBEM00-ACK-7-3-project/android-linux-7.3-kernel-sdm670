@@ -8,6 +8,7 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/jiffies.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -27,12 +28,23 @@ struct pwrseq_qcom_wcn_pdata {
 	int (*match)(struct pwrseq_device *pwrseq, struct device *dev);
 };
 
+/* WCN3990 Bluetooth input votes, separate from the shared WLAN/BT enables. */
+struct pwrseq_qcom_wcn_voltage {
+	struct regulator *reg;
+	u32 min_uv;
+	u32 max_uv;
+};
+
 struct pwrseq_qcom_wcn_ctx {
 	struct pwrseq_device *pwrseq;
+	struct device *dev;
 	struct device_node *of_node;
 	const struct pwrseq_qcom_wcn_pdata *pdata;
 	struct regulator_bulk_data *regs;
+	size_t num_vregs;
 	struct regulator *vddio;
+	bool vddio_unmanaged;
+	struct pwrseq_qcom_wcn_voltage bt_voltages[3];
 	struct gpio_desc *bt_gpio;
 	struct gpio_desc *wlan_gpio;
 	struct gpio_desc *xo_clk_gpio;
@@ -59,14 +71,14 @@ static int pwrseq_qcom_wcn_vddio_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
-	return regulator_enable(ctx->vddio);
+	return ctx->vddio ? regulator_enable(ctx->vddio) : 0;
 }
 
 static int pwrseq_qcom_wcn_vddio_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
-	return regulator_disable(ctx->vddio);
+	return ctx->vddio ? regulator_disable(ctx->vddio) : 0;
 }
 
 static const struct pwrseq_unit_data pwrseq_qcom_wcn_vddio_unit_data = {
@@ -79,14 +91,14 @@ static int pwrseq_qcom_wcn_vregs_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
-	return regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+	return regulator_bulk_enable(ctx->num_vregs, ctx->regs);
 }
 
 static int pwrseq_qcom_wcn_vregs_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
-	return regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
+	return regulator_bulk_disable(ctx->num_vregs, ctx->regs);
 }
 
 static const struct pwrseq_unit_data pwrseq_qcom_wcn_vregs_unit_data = {
@@ -128,6 +140,76 @@ static const struct pwrseq_unit_data pwrseq_qcom_wcn3990_unit_data = {
 	.deps = pwrseq_qcom_wcn3990_unit_deps,
 	.enable = pwrseq_qcom_wcn_clk_enable,
 	.disable = pwrseq_qcom_wcn_clk_disable,
+};
+
+static int pwrseq_qcom_wcn3990_bt_voltage_set(struct pwrseq_device *pwrseq,
+					      bool enable)
+{
+	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	struct pwrseq_qcom_wcn_voltage *voltage;
+	int i, ret, rollback_ret;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->bt_voltages); i++) {
+		voltage = &ctx->bt_voltages[i];
+		if (!voltage->reg)
+			continue;
+
+		ret = regulator_set_voltage(voltage->reg,
+					    enable ? voltage->min_uv : 0,
+					    enable ? voltage->max_uv : INT_MAX);
+		if (ret)
+			goto rollback;
+	}
+
+	return 0;
+
+rollback:
+	/* Keep the unit's previous state if any of the votes failed. */
+	while (--i >= 0) {
+		voltage = &ctx->bt_voltages[i];
+		if (!voltage->reg)
+			continue;
+
+		rollback_ret = regulator_set_voltage(voltage->reg,
+						     enable ? 0 : voltage->min_uv,
+						     enable ? INT_MAX : voltage->max_uv);
+		if (rollback_ret)
+			dev_err(ctx->dev, "Failed to restore BT voltage vote: %d\n",
+				rollback_ret);
+	}
+
+	return ret;
+}
+
+static int pwrseq_qcom_wcn3990_bt_voltage_enable(struct pwrseq_device *pwrseq)
+{
+	return pwrseq_qcom_wcn3990_bt_voltage_set(pwrseq, true);
+}
+
+static int pwrseq_qcom_wcn3990_bt_voltage_disable(struct pwrseq_device *pwrseq)
+{
+	return pwrseq_qcom_wcn3990_bt_voltage_set(pwrseq, false);
+}
+
+static const struct pwrseq_unit_data pwrseq_qcom_wcn3990_bt_voltage_unit = {
+	.name = "bluetooth-input-voltage",
+	.enable = pwrseq_qcom_wcn3990_bt_voltage_enable,
+	.disable = pwrseq_qcom_wcn3990_bt_voltage_disable,
+};
+
+/*
+ * Vote before enabling the shared rails, even if WLAN already holds them.
+ * Reverse teardown drops our shared reference before releasing the BT votes.
+ */
+static const struct pwrseq_unit_data *pwrseq_qcom_wcn3990_bt_unit_deps[] = {
+	&pwrseq_qcom_wcn3990_bt_voltage_unit,
+	&pwrseq_qcom_wcn3990_unit_data,
+	NULL,
+};
+
+static const struct pwrseq_unit_data pwrseq_qcom_wcn3990_bt_unit_data = {
+	.name = "bluetooth-power",
+	.deps = pwrseq_qcom_wcn3990_bt_unit_deps,
 };
 
 static const struct pwrseq_unit_data *pwrseq_qcom_wcn_unit_deps[] = {
@@ -268,7 +350,7 @@ static const struct pwrseq_target_data pwrseq_qcom_wcn_wlan_target_data = {
 /* There are no separate BT and WLAN enablement pins */
 static const struct pwrseq_target_data pwrseq_qcom_wcn3990_bt_target_data = {
 	.name = "bluetooth",
-	.unit = &pwrseq_qcom_wcn3990_unit_data,
+	.unit = &pwrseq_qcom_wcn3990_bt_unit_data,
 };
 
 static const struct pwrseq_target_data pwrseq_qcom_wcn3990_wlan_target_data = {
@@ -443,15 +525,71 @@ static int pwrseq_qcom_wcn_match(struct pwrseq_device *pwrseq,
 static int pwrseq_qcom_wcn3990_match(struct pwrseq_device *pwrseq,
 				     struct device *dev)
 {
+	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	bool unmanaged = device_property_read_bool(dev, "qcom,vddio-supply-unmanaged");
 	int ret;
 
-	/* BT device */
-	ret = pwrseq_qcom_wcn_match_regulator(pwrseq, dev, "vddio-supply");
-	if (ret == PWRSEQ_MATCH_OK)
+	/* BT uses XO as its anchor only for the explicit unmanaged-IO policy. */
+	ret = pwrseq_qcom_wcn_match_regulator(pwrseq, dev,
+					      unmanaged ? "vddxo-supply" : "vddio-supply");
+	if (ret == PWRSEQ_MATCH_OK) {
+		if (unmanaged != ctx->vddio_unmanaged)
+			return -EINVAL;
+		if (unmanaged &&
+		    (!of_device_is_compatible(dev->of_node, "qcom,wcn3990-bt") ||
+		     of_property_present(dev->of_node, "vddio-supply")))
+			return -EINVAL;
 		return ret;
+	}
 
 	/* WiFi device match */
 	return pwrseq_qcom_wcn_match_regulator(pwrseq, dev, "vdd-1.8-xo-supply");
+}
+
+static int pwrseq_qcom_wcn3990_get_bt_voltages(struct pwrseq_qcom_wcn_ctx *ctx)
+{
+	static const char *const properties[] = {
+		"qcom,vddxo-voltage-level",
+		"qcom,vddrf-voltage-level",
+		"qcom,vddch0-voltage-level",
+	};
+	struct device *dev = ctx->dev;
+	struct pwrseq_qcom_wcn_voltage *voltage;
+	u32 levels[2];
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(properties); i++) {
+		if (!device_property_present(dev, properties[i]))
+			continue;
+
+		if (!of_device_is_compatible(ctx->of_node, "qcom,wcn3990-pmu") ||
+		    of_property_count_strings(ctx->of_node, "compatible") != 1)
+			return dev_err_probe(dev, -EINVAL,
+					     "BT input voltage votes require WCN3990\n");
+
+		if (device_property_count_u32(dev, properties[i]) != 2)
+			return dev_err_probe(dev, -EINVAL,
+					     "Invalid %s voltage pair\n", properties[i]);
+
+		ret = device_property_read_u32_array(dev, properties[i], levels, 2);
+		if (ret)
+			return ret;
+		if (!levels[0] || levels[0] > levels[1] || levels[1] > INT_MAX)
+			return dev_err_probe(dev, -EINVAL,
+					     "Invalid %s voltage range\n", properties[i]);
+
+		voltage = &ctx->bt_voltages[i];
+		/* Independent handles keep these votes scoped to the BT target. */
+		voltage->reg = devm_regulator_get_optional(dev, pwrseq_wcn3990_vregs[i]);
+		if (IS_ERR(voltage->reg))
+			return dev_err_probe(dev, PTR_ERR(voltage->reg),
+					     "Failed to get BT voltage regulator %s\n",
+					     pwrseq_wcn3990_vregs[i]);
+		voltage->min_uv = levels[0];
+		voltage->max_uv = levels[1];
+	}
+
+	return 0;
 }
 
 static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
@@ -459,12 +597,15 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct pwrseq_qcom_wcn_ctx *ctx;
 	struct pwrseq_config config;
+	bool wcn3990;
+	char supply[32];
 	int i, ret;
 
 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
 
+	ctx->dev = dev;
 	ctx->of_node = dev->of_node;
 
 	ctx->pdata = device_get_match_data(dev);
@@ -472,24 +613,61 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV,
 				     "Failed to obtain platform data\n");
 
-	ctx->regs = devm_kcalloc(dev, ctx->pdata->num_vregs,
+	wcn3990 = of_device_is_compatible(ctx->of_node, "qcom,wcn3990-pmu") &&
+		  of_property_count_strings(ctx->of_node, "compatible") == 1;
+	ctx->vddio_unmanaged = device_property_read_bool(dev,
+							 "qcom,vddio-supply-unmanaged");
+	if (ctx->vddio_unmanaged &&
+	    (!wcn3990 || device_property_present(dev, "vddio-supply")))
+		return dev_err_probe(dev, -EINVAL, "Invalid unmanaged VDDIO policy\n");
+
+	ctx->num_vregs = ctx->pdata->num_vregs;
+	/* Only WCN3990 has a proven configuration without the second chain. */
+	if (wcn3990 && !device_property_present(dev, "vddch1-supply"))
+		ctx->num_vregs--;
+
+	ctx->regs = devm_kcalloc(dev, ctx->num_vregs,
 				 sizeof(*ctx->regs), GFP_KERNEL);
 	if (!ctx->regs)
 		return -ENOMEM;
 
-	for (i = 0; i < ctx->pdata->num_vregs; i++)
+	for (i = 0; i < ctx->num_vregs; i++) {
 		ctx->regs[i].supply = ctx->pdata->vregs[i];
+		if (!wcn3990)
+			continue;
 
-	ret = devm_regulator_bulk_get(dev, ctx->pdata->num_vregs, ctx->regs);
-	if (ret < 0)
-		return dev_err_probe(dev, ret,
-				     "Failed to get all regulators\n");
+		snprintf(supply, sizeof(supply), "%s-supply", ctx->regs[i].supply);
+		if (!device_property_present(dev, supply))
+			return dev_err_probe(dev, -EINVAL, "Missing %s\n", supply);
+	}
 
-	if (ctx->pdata->has_vddio) {
-		ctx->vddio = devm_regulator_get(dev, "vddio");
+	if (wcn3990) {
+		/* Optional-get semantics forbid dummy substitution for any input. */
+		for (i = 0; i < ctx->num_vregs; i++) {
+			ctx->regs[i].consumer = devm_regulator_get_optional(dev,
+									    ctx->regs[i].supply);
+			if (IS_ERR(ctx->regs[i].consumer))
+				return dev_err_probe(dev, PTR_ERR(ctx->regs[i].consumer),
+						     "Failed to get %s\n", ctx->regs[i].supply);
+		}
+	} else {
+		ret = devm_regulator_bulk_get(dev, ctx->num_vregs, ctx->regs);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "Failed to get all regulators\n");
+	}
+
+	if (ctx->pdata->has_vddio && !ctx->vddio_unmanaged) {
+		if (wcn3990 && !device_property_present(dev, "vddio-supply"))
+			return dev_err_probe(dev, -EINVAL, "Missing vddio-supply\n");
+		ctx->vddio = wcn3990 ? devm_regulator_get_optional(dev, "vddio") :
+				      devm_regulator_get(dev, "vddio");
 		if (IS_ERR(ctx->vddio))
 			return dev_err_probe(dev, PTR_ERR(ctx->vddio), "Failed to get VDDIO\n");
 	}
+
+	ret = pwrseq_qcom_wcn3990_get_bt_voltages(ctx);
+	if (ret)
+		return ret;
 
 	ctx->bt_gpio = devm_gpiod_get_optional(dev, "bt-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->bt_gpio))
