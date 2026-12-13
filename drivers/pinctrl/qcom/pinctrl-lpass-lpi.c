@@ -26,6 +26,13 @@
 #define MAX_NR_GPIO		32
 #define GPIO_FUNC		0
 
+struct lpi_pin_state {
+	u32 cfg;
+	u32 cfg_mask;
+	u32 out;
+	bool out_valid;
+};
+
 struct lpi_pinctrl {
 	struct device *dev;
 	struct pinctrl_dev *ctrl;
@@ -33,9 +40,12 @@ struct lpi_pinctrl {
 	struct pinctrl_desc desc;
 	char __iomem *tlmm_base;
 	char __iomem *slew_base;
+	struct clk *mclk;
 	/* Protects from concurrent register updates */
 	struct mutex lock;
 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
+	/* Only explicitly written fields on a boot-gated island are replayed. */
+	struct lpi_pin_state state[MAX_NR_GPIO];
 	const struct lpi_pinctrl_variant_data *data;
 };
 
@@ -63,6 +73,57 @@ static void lpi_gpio_write_reg(struct lpi_pinctrl *state,
 			       unsigned int val)
 {
 	iowrite32(val, lpi_gpio_reg(state, pin, addr));
+}
+
+static void lpi_gpio_write_state(struct lpi_pinctrl *pctrl, unsigned int pin,
+				 unsigned int addr, u32 val, u32 mask)
+{
+	struct lpi_pin_state *state = &pctrl->state[pin];
+
+	lockdep_assert_held(&pctrl->lock);
+	lpi_gpio_write_reg(pctrl, pin, addr, val);
+	if (!(pctrl->data->flags & LPI_FLAG_BOOT_GATED_ISLAND))
+		return;
+
+	if (addr == LPI_GPIO_CFG_REG) {
+		mask &= LPI_GPIO_PULL_MASK | LPI_GPIO_FUNCTION_MASK |
+			LPI_GPIO_OUT_STRENGTH_MASK | LPI_GPIO_OE_MASK;
+		state->cfg = (state->cfg & ~mask) | (val & mask);
+		state->cfg_mask |= mask;
+	} else if (addr == LPI_GPIO_VALUE_REG) {
+		state->out = val & LPI_GPIO_VALUE_OUT_MASK;
+		state->out_valid = true;
+	}
+}
+
+static void lpi_gpio_replay_reg(struct lpi_pinctrl *pctrl, unsigned int pin,
+				unsigned int addr, u32 val, u32 mask)
+{
+	u32 live, restored;
+
+	if (!mask)
+		return;
+	lpi_gpio_read_reg(pctrl, pin, addr, &live);
+	restored = (live & ~mask) | (val & mask);
+	if (restored != live)
+		lpi_gpio_write_reg(pctrl, pin, addr, restored);
+}
+
+static void lpi_gpio_replay(struct lpi_pinctrl *pctrl)
+{
+	unsigned int pin;
+
+	guard(mutex)(&pctrl->lock);
+	for (pin = 0; pin < pctrl->data->npins; pin++) {
+		const struct lpi_pin_state *state = &pctrl->state[pin];
+
+		/* Restore the output latch before any saved output-enable bit. */
+		if (state->out_valid)
+			lpi_gpio_replay_reg(pctrl, pin, LPI_GPIO_VALUE_REG,
+					    state->out, LPI_GPIO_VALUE_OUT_MASK);
+		lpi_gpio_replay_reg(pctrl, pin, LPI_GPIO_CFG_REG,
+				    state->cfg, state->cfg_mask);
+	}
 }
 
 static int lpi_gpio_read(struct lpi_pinctrl *state, unsigned int pin,
@@ -150,19 +211,22 @@ static int lpi_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
 
 		if (io_val & LPI_GPIO_VALUE_IN_MASK) {
 			if (!(io_val & LPI_GPIO_VALUE_OUT_MASK))
-				lpi_gpio_write_reg(pctrl, group,
-						   LPI_GPIO_VALUE_REG,
-						   io_val | LPI_GPIO_VALUE_OUT_MASK);
+				lpi_gpio_write_state(pctrl, group,
+						     LPI_GPIO_VALUE_REG,
+						     io_val | LPI_GPIO_VALUE_OUT_MASK,
+						     LPI_GPIO_VALUE_OUT_MASK);
 		} else {
 			if (io_val & LPI_GPIO_VALUE_OUT_MASK)
-				lpi_gpio_write_reg(pctrl, group,
-						   LPI_GPIO_VALUE_REG,
-						   io_val & ~LPI_GPIO_VALUE_OUT_MASK);
+				lpi_gpio_write_state(pctrl, group,
+						     LPI_GPIO_VALUE_REG,
+						     io_val & ~LPI_GPIO_VALUE_OUT_MASK,
+						     LPI_GPIO_VALUE_OUT_MASK);
 		}
 	}
 
 	u32p_replace_bits(&val, i, LPI_GPIO_FUNCTION_MASK);
-	lpi_gpio_write_reg(pctrl, pin, LPI_GPIO_CFG_REG, val);
+	lpi_gpio_write_state(pctrl, pin, LPI_GPIO_CFG_REG, val,
+			     LPI_GPIO_FUNCTION_MASK);
 
 	return pm_runtime_put_autosuspend(pctrl->dev);
 }
@@ -323,7 +387,8 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int group,
 	guard(mutex)(&pctrl->lock);
 	if (output_enabled) {
 		val = u32_encode_bits(value ? 1 : 0, LPI_GPIO_VALUE_OUT_MASK);
-		lpi_gpio_write_reg(pctrl, group, LPI_GPIO_VALUE_REG, val);
+		lpi_gpio_write_state(pctrl, group, LPI_GPIO_VALUE_REG, val,
+				     LPI_GPIO_VALUE_OUT_MASK);
 	}
 
 	lpi_gpio_read_reg(pctrl, group, LPI_GPIO_CFG_REG, &val);
@@ -333,7 +398,9 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int group,
 			  LPI_GPIO_OUT_STRENGTH_MASK);
 	u32p_replace_bits(&val, output_enabled, LPI_GPIO_OE_MASK);
 
-	lpi_gpio_write_reg(pctrl, group, LPI_GPIO_CFG_REG, val);
+	lpi_gpio_write_state(pctrl, group, LPI_GPIO_CFG_REG, val,
+			     LPI_GPIO_PULL_MASK | LPI_GPIO_OUT_STRENGTH_MASK |
+			     LPI_GPIO_OE_MASK);
 
 	return pm_runtime_put_autosuspend(pctrl->dev);
 }
@@ -496,6 +563,49 @@ err_pinctrl:
 	return ret;
 }
 
+int lpi_pinctrl_runtime_suspend(struct device *dev)
+{
+	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+
+	if (!(pctrl->data->flags & LPI_FLAG_BOOT_GATED_ISLAND))
+		return pm_clk_suspend(dev);
+
+	clk_disable_unprepare(pctrl->mclk);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(lpi_pinctrl_runtime_suspend);
+
+int lpi_pinctrl_runtime_resume(struct device *dev)
+{
+	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+	int ret;
+
+	if (!(pctrl->data->flags & LPI_FLAG_BOOT_GATED_ISLAND))
+		return pm_clk_resume(dev);
+
+	/* A failed DSP vote must prevent every subsequent register access. */
+	ret = clk_prepare_enable(pctrl->mclk);
+	if (ret)
+		return ret;
+	/* Callers acquire runtime PM before the register-update mutex. */
+	lpi_gpio_replay(pctrl);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(lpi_pinctrl_runtime_resume);
+
+static void lpi_pinctrl_pm_cleanup(void *data)
+{
+	struct device *dev = data;
+
+	/* GPIO and pinctrl devres have already removed their users/debugfs. */
+	pm_runtime_disable(dev);
+	if (!pm_runtime_status_suspended(dev))
+		lpi_pinctrl_runtime_suspend(dev);
+	pm_runtime_set_suspended(dev);
+	pm_runtime_dont_use_autosuspend(dev);
+}
+
 int lpi_pinctrl_probe(struct platform_device *pdev)
 {
 	const struct lpi_pinctrl_variant_data *data;
@@ -531,17 +641,45 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 					     "Slew resource not provided\n");
 	}
 
-	ret = devm_pm_clk_create(dev);
-	if (ret)
-		return ret;
+	if (data->flags & LPI_FLAG_BOOT_GATED_ISLAND) {
+		/* Acquire without voting: the DSP must acknowledge runtime resume. */
+		pctrl->mclk = devm_clk_get(dev, "mclk");
+		if (IS_ERR(pctrl->mclk))
+			return dev_err_probe(dev, PTR_ERR(pctrl->mclk),
+					     "MCLK is required for LPI register access\n");
 
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0 && ret != -ENODEV)
-		return ret;
+		/* Q6 set_rate caches the rate; prepare sends it to the DSP. */
+		ret = clk_set_rate(pctrl->mclk, 9600000);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to set LPI MCLK rate\n");
+
+		ret = pm_runtime_set_suspended(dev);
+		if (ret)
+			return ret;
+	} else {
+		ret = devm_pm_clk_create(dev);
+		if (ret)
+			return ret;
+
+		ret = of_pm_clk_add_clks(dev);
+		if (ret < 0 && ret != -ENODEV)
+			return ret;
+	}
+
+	if (data->flags & LPI_FLAG_BOOT_GATED_ISLAND) {
+		ret = devm_mutex_init(dev, &pctrl->lock);
+		if (ret)
+			return ret;
+	}
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
-	ret = devm_pm_runtime_enable(dev);
+	if (data->flags & LPI_FLAG_BOOT_GATED_ISLAND) {
+		pm_runtime_enable(dev);
+		ret = devm_add_action_or_reset(dev, lpi_pinctrl_pm_cleanup, dev);
+	} else {
+		ret = devm_pm_runtime_enable(dev);
+	}
 	if (ret)
 		return ret;
 
@@ -556,19 +694,19 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 	pctrl->chip.parent = dev;
 	pctrl->chip.base = -1;
 	if (data->flags & LPI_FLAG_BOOT_GATED_ISLAND) {
-		/* The firmware hands the LPASS island over gated and no
-		 * clocks are listed, so gpiolib's registration-time
-		 * get_direction() sweep would issue the first bus access
-		 * to the island and hang the interconnect. Keep the
-		 * register block untouched until the audio stack powers
-		 * the island; line directions default to input. */
+		/*
+		 * Keep registration MMIO-free while firmware's island is gated.
+		 * Runtime accesses must first obtain a successful MCLK vote;
+		 * line directions default to input until explicitly configured.
+		 */
 		pctrl->chip.get_direction = NULL;
 	}
 	pctrl->chip.ngpio = data->npins;
 	pctrl->chip.label = dev_name(dev);
 	pctrl->chip.can_sleep = true;
 
-	mutex_init(&pctrl->lock);
+	if (!(data->flags & LPI_FLAG_BOOT_GATED_ISLAND))
+		mutex_init(&pctrl->lock);
 
 	pctrl->ctrl = devm_pinctrl_register(dev, &pctrl->desc, pctrl);
 	if (IS_ERR(pctrl->ctrl)) {
@@ -590,7 +728,8 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 	return 0;
 
 err_pinctrl:
-	mutex_destroy(&pctrl->lock);
+	if (!(data->flags & LPI_FLAG_BOOT_GATED_ISLAND))
+		mutex_destroy(&pctrl->lock);
 
 	return ret;
 }
@@ -600,6 +739,10 @@ void lpi_pinctrl_remove(struct platform_device *pdev)
 {
 	struct lpi_pinctrl *pctrl = platform_get_drvdata(pdev);
 	int i;
+
+	/* Managed pinctrl teardown frees groups before PM/lock cleanup. */
+	if (pctrl->data->flags & LPI_FLAG_BOOT_GATED_ISLAND)
+		return;
 
 	mutex_destroy(&pctrl->lock);
 

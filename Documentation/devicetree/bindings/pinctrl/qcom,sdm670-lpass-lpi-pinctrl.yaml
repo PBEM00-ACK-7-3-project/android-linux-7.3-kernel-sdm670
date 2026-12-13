@@ -21,6 +21,15 @@ properties:
     items:
       - description: LPASS LPI TLMM Control and Status registers
 
+  clocks:
+    maxItems: 1
+    description:
+      Internal CDC master clock required to power the LPASS island before
+      accessing pin registers.
+
+  clock-names:
+    const: mclk
+
 patternProperties:
   "-state$":
     oneOf:
@@ -49,7 +58,7 @@ $defs:
 
       function:
         enum: [ gpio, comp_rx, dmic1_clk, dmic1_data, dmic2_clk, dmic2_data,
-                i2s1_clk, i2s_data, i2s_ws, lpi_cdc_rst, mclk0, pdm_rx,
+                i2s1_clk, i2s1_data, i2s1_ws, lpi_cdc_rst, mclk0, pdm_rx,
                 pdm_sync, pdm_tx, slimbus_clk ]
         description:
           Specify the alternative function to be configured for the specified
@@ -61,6 +70,8 @@ allOf:
 required:
   - compatible
   - reg
+  - clocks
+  - clock-names
 
 unevaluatedProperties: false
 
@@ -69,6 +80,8 @@ examples:
     lpi_tlmm: pinctrl@62b40000 {
         compatible = "qcom,sdm670-lpass-lpi-pinctrl";
         reg = <0x62b40000 0x20000>;
+        clocks = <&codec_mclk>;
+        clock-names = "mclk";
         gpio-controller;
         #gpio-cells = <2>;
         gpio-ranges = <&lpi_tlmm 0 0 32>;

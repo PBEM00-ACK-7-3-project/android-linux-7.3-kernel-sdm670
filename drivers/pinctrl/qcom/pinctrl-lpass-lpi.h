@@ -11,6 +11,7 @@
 
 #include "../core.h"
 
+struct device;
 struct platform_device;
 
 struct pinctrl_pin_desc;
@@ -98,6 +99,7 @@ struct pinctrl_pin_desc;
  */
 #define LPI_FLAG_SLEW_RATE_SAME_REG			BIT(0)
 #define LPI_FLAG_USE_PREDEFINED_PIN_OFFSET		BIT(1)
+/* Registration is MMIO-free; runtime access requires a 9.6 MHz MCLK vote. */
 #define LPI_FLAG_BOOT_GATED_ISLAND		BIT(2)
 
 struct lpi_pingroup {
@@ -128,5 +130,7 @@ struct lpi_pinctrl_variant_data {
 
 int lpi_pinctrl_probe(struct platform_device *pdev);
 void lpi_pinctrl_remove(struct platform_device *pdev);
+int lpi_pinctrl_runtime_suspend(struct device *dev);
+int lpi_pinctrl_runtime_resume(struct device *dev);
 
 #endif /*__PINCTRL_LPASS_LPI_H__*/

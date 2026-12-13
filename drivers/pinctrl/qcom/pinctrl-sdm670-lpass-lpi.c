@@ -7,7 +7,6 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
 #include <linux/pinctrl/pinctrl.h>
 
@@ -67,6 +66,12 @@ static const struct pinctrl_pin_desc sdm670_lpi_pinctrl_pins[] = {
 	PINCTRL_PIN(31, "gpio31"),
 };
 
+static const char * const gpio_groups[] = {
+	"gpio0", "gpio1", "gpio2", "gpio3", "gpio4", "gpio5", "gpio6", "gpio7",
+	"gpio8", "gpio9", "gpio10", "gpio11", "gpio12", "gpio13", "gpio14", "gpio15",
+	"gpio16", "gpio17", "gpio18", "gpio19", "gpio20", "gpio21", "gpio22", "gpio23",
+	"gpio24", "gpio25", "gpio26", "gpio27", "gpio28", "gpio29", "gpio30", "gpio31",
+};
 static const char * const comp_rx_groups[] = { "gpio22", "gpio24" };
 static const char * const dmic1_clk_groups[] = { "gpio26" };
 static const char * const dmic1_data_groups[] = { "gpio27" };
@@ -132,6 +137,7 @@ static const struct lpi_function sdm670_lpi_pinctrl_functions[] = {
 	LPI_FUNCTION(pdm_rx),
 	LPI_FUNCTION(pdm_sync),
 	LPI_FUNCTION(slimbus_clk),
+	LPI_FUNCTION(gpio),
 };
 
 static const struct lpi_pinctrl_variant_data sdm670_lpi_pinctrl_data = {
@@ -155,7 +161,8 @@ static const struct of_device_id sdm670_lpi_pinctrl_of_match[] = {
 MODULE_DEVICE_TABLE(of, sdm670_lpi_pinctrl_of_match);
 
 static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+	RUNTIME_PM_OPS(lpi_pinctrl_runtime_suspend, lpi_pinctrl_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 static struct platform_driver sdm670_lpi_pinctrl_driver = {
