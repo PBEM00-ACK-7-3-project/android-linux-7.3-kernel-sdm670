@@ -293,7 +293,7 @@ struct asm_aac_frame_size_control_t {
 	u32 ctl_value;
 } __packed;
 
-/* OPLUS SDM710 variant: v2 + frame size control tail (DSP requires it) */
+/* OPLUS SDM710 control payload: AAC v2 plus a separately sent frame control. */
 struct asm_aac_enc_cfg_t {
 	struct asm_aac_enc_cfg_v2_t aac_cfg;
 	struct asm_aac_frame_size_control_t frame_ctl;
@@ -311,10 +311,30 @@ struct afe_enc_config {
 	union afe_enc_config_data data;
 };
 
+/*
+ * Byte control ABI (not the in-kernel afe_enc_config layout), little-endian:
+ * format at 0; SBC 24 bytes at 4, or AAC v2 16 bytes at 4 + frame control at 20;
+ * bytes 28..35 reserved and zero. An all-zero payload selects unencoded PCM.
+ * Scrambler and PCM input properties use separate controls on SLIMBUS_7_RX.
+ */
+#define Q6AFE_ENC_CFG_CTL_SIZE	36
+#define Q6AFE_AAC_FRAME_CTL_MTU	0
+#define Q6AFE_AAC_FRAME_CTL_PEAK_BIT_RATE	1
+
+struct q6afe_enc_pcm_cfg {
+	u32 sample_rate;
+	u16 bit_width;
+	u16 num_channels;
+};
+
 int q6afe_bt_port_prepare(struct q6afe_port *port,
-			  struct q6afe_int_bt_fm_cfg *cfg);
+			 const struct q6afe_int_bt_fm_cfg *cfg);
+int q6afe_enc_cfg_validate(const struct afe_enc_config *enc);
+int q6afe_port_set_enc_config(struct q6afe_port *port,
+			     const struct afe_enc_config *enc,
+			     const struct q6afe_enc_pcm_cfg *pcm);
 int q6afe_bt_send_enc_config(struct q6afe_port *port,
-			     struct afe_enc_config *enc);
+			     const struct afe_enc_config *enc);
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);

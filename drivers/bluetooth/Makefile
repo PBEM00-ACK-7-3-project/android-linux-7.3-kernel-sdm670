@@ -52,5 +52,5 @@ hci_uart-$(CONFIG_BT_HCIUART_AML)	+= hci_aml.o
 hci_uart-objs				:= $(hci_uart-y)
 
 CONTEXT_ANALYSIS := y
-obj-$(CONFIG_BTFM_SLIM) += btfm_slim.o btfm_slim_codec.o
-obj-$(CONFIG_BTFM_SLIM_WCN3990) += btfm_slim_wcn3990.o
+obj-$(CONFIG_BTFM_SLIM) += btfm_slim_driver.o
+btfm_slim_driver-y := btfm_slim.o btfm_slim_codec.o btfm_slim_wcn3990.o

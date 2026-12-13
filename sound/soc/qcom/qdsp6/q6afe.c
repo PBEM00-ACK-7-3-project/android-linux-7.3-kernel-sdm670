@@ -33,6 +33,10 @@
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
 #define AFE_MODULE_TDM			0x0001028A
+#define AFE_MODULE_PORT			0x000102a6
+#define AFE_PARAM_ID_PORT_MEDIA_TYPE	0x000102a7
+#define AFE_SB_DATA_FORMAT_GENERIC_COMPRESSED	3
+#define AFE_SLIMBUS_DEVICE_2		1
 
 #define AFE_PARAM_ID_CDC_SLIMBUS_SLAVE_CFG 0x00010235
 #define AFE_PARAM_ID_USB_AUDIO_DEV_PARAMS    0x000102A5
@@ -123,6 +127,8 @@
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX      0x400c
 /* SLIMbus Tx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX      0x400d
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX      0x400e
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX      0x400f
 #define AFE_PORT_ID_PRIMARY_MI2S_RX         0x1000
 #define AFE_PORT_ID_PRIMARY_MI2S_TX         0x1001
 #define AFE_PORT_ID_SECONDARY_MI2S_RX       0x1002
@@ -653,6 +659,9 @@ struct afe_param_id_slot_mapping_cfg {
 struct q6afe_port {
 	wait_queue_head_t wait;
 	union afe_port_config port_cfg;
+	struct afe_enc_config enc_config;
+	struct q6afe_enc_pcm_cfg enc_pcm;
+	bool enc_valid;
 	struct afe_param_id_slot_mapping_cfg *scfg;
 	struct aprv2_ibasic_rsp_result_t result;
 	int token;
@@ -718,6 +727,10 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_5_TX, 0, 1},
 	[SLIMBUS_6_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX,
 				SLIMBUS_6_TX, 0, 1},
+	[SLIMBUS_7_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX,
+				SLIMBUS_7_RX, 1, 1},
+	[SLIMBUS_7_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX,
+				SLIMBUS_7_TX, 0, 1},
 	[PRIMARY_MI2S_RX] = { AFE_PORT_ID_PRIMARY_MI2S_RX,
 				PRIMARY_MI2S_RX, 1, 1},
 	[PRIMARY_MI2S_TX] = { AFE_PORT_ID_PRIMARY_MI2S_TX,
@@ -1381,6 +1394,23 @@ void q6afe_slim_port_prepare(struct q6afe_port *port,
 {
 	union afe_port_config *pcfg = &port->port_cfg;
 
+	if (port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX ||
+	    port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX) {
+		struct afe_param_id_slimbus_cfg *wire = &pcfg->slim_cfg;
+
+		memset(wire, 0, sizeof(*wire));
+		wire->sb_cfg_minor_version = cpu_to_le32(AFE_API_VERSION_SLIMBUS_CONFIG);
+		/* WCN3990 is on the second SLIMbus hardware controller. */
+		wire->slimbus_dev_id = cpu_to_le16(AFE_SLIMBUS_DEVICE_2);
+		wire->sample_rate = cpu_to_le32(cfg->sample_rate);
+		wire->bit_width = cpu_to_le16(cfg->bit_width);
+		wire->num_channels = cpu_to_le16(cfg->num_channels);
+		wire->data_format = cpu_to_le16(cfg->data_format);
+		memcpy(wire->shared_ch_mapping, cfg->ch_mapping,
+		       sizeof(wire->shared_ch_mapping));
+		return;
+	}
+
 	pcfg->slim_cfg.sb_cfg_minor_version = AFE_API_VERSION_SLIMBUS_CONFIG;
 	pcfg->slim_cfg.sample_rate = cfg->sample_rate;
 	pcfg->slim_cfg.bit_width = cfg->bit_width;
@@ -1716,14 +1746,118 @@ EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
  * @cfg: BT/FM port config (AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG)
  */
 int q6afe_bt_port_prepare(struct q6afe_port *port,
-			  struct q6afe_int_bt_fm_cfg *cfg)
+			 const struct q6afe_int_bt_fm_cfg *cfg)
 {
-	port->port_cfg.int_bt_fm = *cfg;
-	port->cfg_type = AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG;
+	struct q6afe_int_bt_fm_cfg *wire = &port->port_cfg.int_bt_fm;
+
+	if (port->cfg_type != AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG ||
+	    cfg->bt_fm_cfg_minor_version != AFE_API_VERSION_INTERNAL_BT_FM_CONFIG ||
+	    cfg->bit_width != 16 || !cfg->num_channels || cfg->num_channels > 2)
+		return -EINVAL;
+
+	switch (port->id) {
+	case AFE_PORT_ID_INTERNAL_BT_SCO_RX:
+	case AFE_PORT_ID_INTERNAL_BT_SCO_TX:
+		if (cfg->sample_rate != 8000 && cfg->sample_rate != 16000)
+			return -EINVAL;
+		break;
+	case AFE_PORT_ID_INTERNAL_BT_A2DP_RX:
+		if (cfg->sample_rate != 48000)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	wire->bt_fm_cfg_minor_version = cpu_to_le32(cfg->bt_fm_cfg_minor_version);
+	wire->num_channels = cpu_to_le16(cfg->num_channels);
+	wire->bit_width = cpu_to_le16(cfg->bit_width);
+	wire->sample_rate = cpu_to_le32(cfg->sample_rate);
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6afe_bt_port_prepare);
+
+/* Values and bounds are from the CAF encoder configuration ABI. */
+int q6afe_enc_cfg_validate(const struct afe_enc_config *enc)
+{
+	const struct asm_sbc_enc_cfg_t *sbc = &enc->data.sbc_config;
+	const struct asm_aac_enc_cfg_t *aac = &enc->data.aac_config;
+
+	if (enc->scrambler_mode > 1 || enc->mono_mode)
+		return -EINVAL;
+
+	switch (enc->format) {
+	case AFE_MEDIA_FMT_SBC:
+		if ((sbc->num_subbands != 4 && sbc->num_subbands != 8) ||
+		    (sbc->blk_len != 4 && sbc->blk_len != 8 &&
+		     sbc->blk_len != 12 && sbc->blk_len != 16) ||
+		    sbc->alloc_method > 1 || !sbc->bit_rate ||
+		    sbc->bit_rate > (sbc->channel_mode == 1 ? 320000 : 512000))
+			return -EINVAL;
+		switch (sbc->channel_mode) {
+		case 0: /* Native */
+		case 1: /* Mono */
+		case 2: /* Stereo */
+		case 8: /* Dual mono */
+		case 9: /* Joint stereo */
+			break;
+		default:
+			return -EINVAL;
+		}
+		switch (sbc->sample_rate) {
+		case 0: /* Native */
+		case 16000:
+		case 32000:
+		case 44100:
+		case 48000:
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case AFE_MEDIA_FMT_AAC_V2:
+		if (!aac->aac_cfg.bit_rate ||
+		    (aac->aac_cfg.enc_mode != 2 && aac->aac_cfg.enc_mode != 5 &&
+		     aac->aac_cfg.enc_mode != 29) ||
+		    (aac->aac_cfg.aac_fmt_flag != 0 && aac->aac_cfg.aac_fmt_flag != 3) ||
+		    aac->aac_cfg.channel_cfg > 2 ||
+		    (aac->aac_cfg.enc_mode == 29 && aac->aac_cfg.channel_cfg == 1) ||
+		    aac->aac_cfg.sample_rate > 384000 ||
+		    aac->frame_ctl.ctl_type > Q6AFE_AAC_FRAME_CTL_PEAK_BIT_RATE)
+			return -EINVAL;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+EXPORT_SYMBOL_GPL(q6afe_enc_cfg_validate);
+
+/* Stage a complete configuration; DSP writes happen after interface config. */
+int q6afe_port_set_enc_config(struct q6afe_port *port,
+			     const struct afe_enc_config *enc,
+			     const struct q6afe_enc_pcm_cfg *pcm)
+{
+	int ret;
+
+	if (enc) {
+		ret = q6afe_enc_cfg_validate(enc);
+		if (ret)
+			return ret;
+		if (port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX &&
+		    (!pcm || !pcm->sample_rate || !pcm->num_channels ||
+		     pcm->num_channels > AFE_MAX_CHAN_COUNT ||
+		     (pcm->bit_width != 16 && pcm->bit_width != 24 &&
+		      pcm->bit_width != 32)))
+			return -EINVAL;
+		port->enc_config = *enc;
+		if (pcm)
+			port->enc_pcm = *pcm;
+	}
+	port->enc_valid = !!enc;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_port_set_enc_config);
 
 /**
  * q6afe_bt_send_enc_config() - Configure the AFE port-level encoder.
@@ -1737,7 +1871,7 @@ EXPORT_SYMBOL_GPL(q6afe_bt_port_prepare);
  * @enc: Encoder configuration (format + codec payload)
  */
 int q6afe_bt_send_enc_config(struct q6afe_port *port,
-			     struct afe_enc_config *enc)
+			     const struct afe_enc_config *enc)
 {
 	struct {
 		u32 fmt_id;
@@ -1759,17 +1893,11 @@ int q6afe_bt_send_enc_config(struct q6afe_port *port,
 	int psize;
 	int ret;
 
-	switch (enc->format) {
-	case AFE_MEDIA_FMT_SBC:
-	case AFE_MEDIA_FMT_AAC_V2:
-		break;
-	default:
-		dev_err(port->afe->dev, "unsupported AFE enc format 0x%x\n",
-			enc->format);
-		return -EINVAL;
-	}
+	ret = q6afe_enc_cfg_validate(enc);
+	if (ret)
+		return ret;
 
-	fmt_id_param.fmt_id = enc->format;
+	fmt_id_param.fmt_id = cpu_to_le32(enc->format);
 	ret = q6afe_port_set_param_v2(port, &fmt_id_param,
 				      AFE_ENCODER_PARAM_ID_ENC_FMT_ID,
 				      AFE_MODULE_ID_ENCODER,
@@ -1780,21 +1908,38 @@ int q6afe_bt_send_enc_config(struct q6afe_port *port,
 	}
 
 	memset(&enc_blk_param, 0, sizeof(enc_blk_param));
-	psize = 4;
+	psize = sizeof(enc_blk_param.enc_cfg_blk_size);
 	switch (enc->format) {
-	case AFE_MEDIA_FMT_SBC:
-		enc_blk_param.enc_blk_config.sbc_config =
-			enc->data.sbc_config;
-		psize += sizeof(enc_blk_param.enc_blk_config.sbc_config);
-		break;
-	case AFE_MEDIA_FMT_AAC_V2:
-		enc_blk_param.enc_blk_config.aac_config =
-			enc->data.aac_config;
-		psize += sizeof(enc_blk_param.enc_blk_config.aac_config);
+	case AFE_MEDIA_FMT_SBC: {
+		const struct asm_sbc_enc_cfg_t *src = &enc->data.sbc_config;
+		struct asm_sbc_enc_cfg_t *dst = &enc_blk_param.enc_blk_config.sbc_config;
+
+		dst->num_subbands = cpu_to_le32(src->num_subbands);
+		dst->blk_len = cpu_to_le32(src->blk_len);
+		dst->channel_mode = cpu_to_le32(src->channel_mode);
+		dst->alloc_method = cpu_to_le32(src->alloc_method);
+		dst->bit_rate = cpu_to_le32(src->bit_rate);
+		dst->sample_rate = cpu_to_le32(src->sample_rate);
+		psize += sizeof(*dst);
 		break;
 	}
+	case AFE_MEDIA_FMT_AAC_V2: {
+		const struct asm_aac_enc_cfg_v2_t *src = &enc->data.aac_config.aac_cfg;
+		struct asm_aac_enc_cfg_v2_t *dst =
+			&enc_blk_param.enc_blk_config.aac_config.aac_cfg;
+
+		dst->bit_rate = cpu_to_le32(src->bit_rate);
+		dst->enc_mode = cpu_to_le32(src->enc_mode);
+		dst->aac_fmt_flag = cpu_to_le16(src->aac_fmt_flag);
+		dst->channel_cfg = cpu_to_le16(src->channel_cfg);
+		dst->sample_rate = cpu_to_le32(src->sample_rate);
+		/* The frame-control tail is NOT part of ENC_CFG_BLK. */
+		psize += sizeof(*dst);
+		break;
+	}
+	}
 	enc_blk_param.enc_cfg_blk_size =
-			psize - sizeof(enc_blk_param.enc_cfg_blk_size);
+		cpu_to_le32(psize - sizeof(enc_blk_param.enc_cfg_blk_size));
 
 	ret = q6afe_port_set_param_v2(port, &enc_blk_param,
 				      AFE_ENCODER_PARAM_ID_ENC_CFG_BLK,
@@ -1807,9 +1952,9 @@ int q6afe_bt_send_enc_config(struct q6afe_port *port,
 	if (enc->format == AFE_MEDIA_FMT_AAC_V2 &&
 	    enc->data.aac_config.frame_ctl.ctl_value > 0) {
 		frame_ctl_param.ctl_type =
-			enc->data.aac_config.frame_ctl.ctl_type;
+			cpu_to_le32(enc->data.aac_config.frame_ctl.ctl_type);
 		frame_ctl_param.ctl_value =
-			enc->data.aac_config.frame_ctl.ctl_value;
+			cpu_to_le32(enc->data.aac_config.frame_ctl.ctl_value);
 		ret = q6afe_port_set_param_v2(port, &frame_ctl_param,
 					      AFE_PARAM_ID_AAC_FRM_SIZE_CONTROL,
 					      AFE_MODULE_ID_ENCODER,
@@ -1821,7 +1966,7 @@ int q6afe_bt_send_enc_config(struct q6afe_port *port,
 		}
 	}
 
-	pkt_id_param.enc_packetizer_id = AFE_MODULE_ID_PACKETIZER_COP;
+	pkt_id_param.enc_packetizer_id = cpu_to_le32(AFE_MODULE_ID_PACKETIZER_COP);
 	ret = q6afe_port_set_param_v2(port, &pkt_id_param,
 				      AFE_ENCODER_PARAM_ID_PACKETIZER_ID,
 				      AFE_MODULE_ID_ENCODER,
@@ -1831,7 +1976,7 @@ int q6afe_bt_send_enc_config(struct q6afe_port *port,
 		return ret;
 	}
 
-	scrambler_param.enable_scrambler = enc->scrambler_mode;
+	scrambler_param.enable_scrambler = cpu_to_le32(enc->scrambler_mode);
 	ret = q6afe_port_set_param_v2(port, &scrambler_param,
 				      AFE_ENCODER_PARAM_ID_ENABLE_SCRAMBLING,
 				      AFE_MODULE_ID_ENCODER,
@@ -1860,15 +2005,54 @@ int q6afe_port_start(struct q6afe_port *port)
 	int port_id = port->id;
 	int ret, param_id = port->cfg_type;
 	struct apr_pkt *pkt;
-	int pkt_size;
+	int pkt_size, config_size = sizeof(port->port_cfg);
 
-	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
-				       AFE_MODULE_AUDIO_DEV_INTERFACE,
-				       sizeof(port->port_cfg));
+	if (param_id == AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG) {
+		static_assert(sizeof(struct q6afe_int_bt_fm_cfg) == 12);
+		config_size = sizeof(port->port_cfg.int_bt_fm);
+	} else if (port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX ||
+		   port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX) {
+		config_size = sizeof(port->port_cfg.slim_cfg);
+		if (port->enc_valid)
+			port->port_cfg.slim_cfg.data_format =
+				cpu_to_le16(AFE_SB_DATA_FORMAT_GENERIC_COMPRESSED);
+	}
+
+	ret = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+				    AFE_MODULE_AUDIO_DEV_INTERFACE, config_size);
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
 		return ret;
+	}
+
+	if (port->enc_valid) {
+		ret = q6afe_bt_send_enc_config(port, &port->enc_config);
+		if (ret)
+			return ret;
+
+		if (port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX) {
+			struct {
+				__le32 minor_version;
+				__le32 sample_rate;
+				__le16 bit_width;
+				__le16 num_channels;
+				__le16 data_format;
+				__le16 reserved;
+			} __packed media = {
+				.minor_version = cpu_to_le32(1),
+				.sample_rate = cpu_to_le32(port->enc_pcm.sample_rate),
+				.bit_width = cpu_to_le16(port->enc_pcm.bit_width),
+				.num_channels = cpu_to_le16(port->enc_pcm.num_channels),
+			};
+
+			static_assert(sizeof(media) == 16);
+			ret = q6afe_port_set_param_v2(port, &media,
+					AFE_PARAM_ID_PORT_MEDIA_TYPE,
+					AFE_MODULE_PORT, sizeof(media));
+			if (ret)
+				return ret;
+		}
 	}
 
 	if (port->scfg) {
@@ -1959,6 +2143,8 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX:
 		cfg_type = AFE_PARAM_ID_SLIMBUS_CONFIG;
 		break;
 

@@ -94,9 +94,12 @@ int btfm_slim_chrk_enable_port(struct btfmslim *btfmslim, uint8_t port_num,
 	uint16_t reg;
 	uint8_t prev_reg_val = 0;
 
+	lockdep_assert_held(&btfmslim->io_lock);
+	if (rxport ? (port_num < 16 || port_num >= 32) : port_num >= 16)
+		return -EINVAL;
 	BTFMSLIM_DBG("port(%d) enable(%d)", port_num, enable);
 	if (rxport) {
-		BTFMSLIM_DBG("sample rate is %d", btfmslim->sample_rate);
+		BTFMSLIM_DBG("sample rate is %u", btfmslim->port_rates[port_num]);
 		if (enable) {
 			/* For SCO Rx, A2DP Rx other than 44.1 and 88.2Khz */
 			if (port_num < 24) {
@@ -111,20 +114,14 @@ int btfm_slim_chrk_enable_port(struct btfmslim *btfmslim, uint8_t port_num,
 					rxport_num);
 			}
 
-			if (btfmslim->sample_rate == 44100 ||
-				btfmslim->sample_rate == 88200) {
-				BTFMSLIM_DBG("unsetting multichannel bit");
-				ret = btfm_slim_read(btfmslim, reg,  1,
-							&prev_reg_val, IFD);
-				if (ret < 0) {
-					BTFMSLIM_ERR("error %d reading", ret);
-					prev_reg_val = 0;
-				}
-				BTFMSLIM_DBG("prev_reg_val (%d) from reg(%x)",
-						prev_reg_val, reg);
-				reg_val = prev_reg_val & ~reg_val;
-			} else
-				BTFMSLIM_DBG("setting multichannel bit");
+				ret = btfm_slim_read(btfmslim, reg, 1, &prev_reg_val, IFD);
+				if (ret)
+					return ret;
+				if (btfmslim->port_rates[port_num] == 44100 ||
+				    btfmslim->port_rates[port_num] == 88200)
+					reg_val = prev_reg_val & ~reg_val;
+				else
+					reg_val |= prev_reg_val;
 
 			BTFMSLIM_DBG("writing reg_val (%d) to reg(%x)",
 				reg_val, reg);

@@ -159,9 +159,8 @@
 #define INT_BT_SCO_RX		153
 #define INT_BT_SCO_TX		154
 #define INT_BT_A2DP_RX		155
-#define INT_BT_SCO_RX		153
-#define INT_BT_SCO_TX		154
-#define INT_BT_A2DP_RX		155
+#define SLIMBUS_7_RX		156
+#define SLIMBUS_7_TX		157
 
 #define LPASS_CLK_ID_PRI_MI2S_IBIT	1
 #define LPASS_CLK_ID_PRI_MI2S_EBIT	2
