@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/knowles,ia6xx.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Knowles IA6xx UART-controlled Special PDM microphone
+
+maintainers:
+  - ALSA SoC maintainers <alsa-devel@alsa-project.org>
+
+description: |
+  The IA6xx is an audio processor with a UART firmware/control interface and a
+  Special PDM audio output. It is a child of its UART controller, not a platform
+  device using a userspace TTY name. The UART operates at 115200 baud during
+  interface detection and 2000000 baud after the bootloader handshake, with
+  eight data bits, no parity, two stop bits and no hardware flow control.
+
+  The sound card attaches this device as an auxiliary component. Two separate
+  serial audio-path widgets keep the microphone endpoints independent. Place
+  "ADNC SPL Mode" between DigitalMic4 and the receiving DMIC4 input, and place
+  "DMIC3 Pin State" between DigitalMic3 and the receiving DMIC3 input. Both
+  widgets lease the shared pins and clock, but only Special PDM uses firmware.
+  Firmware is loaded on first Special PDM use, never for standalone DMIC3.
+  No keyword-detection or hotword interface is provided.
+
+  The driver owns the Special PDM pin states. It selects the active state only
+  after the firmware acknowledges Special PDM mode, and selects the sleep state
+  before waking the processor out of that mode. If DMIC3 still holds a pin
+  lease, Special PDM exit is deferred until that last lease is released.
+  Simultaneous DMIC3/4 power-up starts Special PDM before activating the shared
+  pins. Adding a new Special PDM mode to an already running standalone DMIC3
+  requires restarting PCM, rather than disrupting an active capture stream.
+  The shared 9.6 MHz internal CDC clock is prepared before pin access and held
+  until the pins have been put to sleep. It is not an always-on clock or the
+  Special PDM bit-clock frequency.
+  UART pins belong to the parent UART controller's default/sleep states.
+
+allOf:
+  - $ref: /schemas/serial/serial-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: knowles,ia6xx
+
+  enable-gpios:
+    maxItems: 1
+    description: Active-high enable for the processor's LDO power supply.
+
+  interrupts:
+    maxItems: 1
+    description: Active-low firmware event interrupt; not a keyword wake source.
+
+  clocks:
+    maxItems: 1
+    description: Shared internal CDC clock used for PDM pin access, at 9.6 MHz.
+
+  clock-names:
+    items:
+      - const: mclk
+
+  firmware-name:
+    items:
+      - description: UART firmware image, including its AUDIENCE header.
+      - description: Matching hardware image, including its AUDIENCE header.
+    description: |
+      A matched UART/hardware image pair. The little-endian 32-bit signatures at
+      byte offset 32 must match; the files have different lengths. The default
+      board configuration uses the VS pair, not the barge-in pair. Selecting a
+      firmware pair does not expose keyword-detection capabilities.
+
+  pinctrl-names:
+    items:
+      - const: pdm-active
+      - const: pdm-sleep
+
+  pinctrl-0:
+    description: Active Special PDM clock and data pins.
+
+  pinctrl-1:
+    description: Inactive Special PDM clock and data pins.
+
+required:
+  - compatible
+  - enable-gpios
+  - clocks
+  - clock-names
+  - firmware-name
+  - pinctrl-names
+  - pinctrl-0
+  - pinctrl-1
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    serial {
+        mcu {
+            compatible = "knowles,ia6xx";
+            enable-gpios = <&tlmm 98 GPIO_ACTIVE_HIGH>;
+            interrupt-parent = <&tlmm>;
+            interrupts = <97 IRQ_TYPE_LEVEL_LOW>;
+            clocks = <&codec_mclk>;
+            clock-names = "mclk";
+            firmware-name = "audience/ia6xx/ia6xx-vs-uart.bin",
+                            "audience/ia6xx/ia6xx-vs-hw.bin";
+            pinctrl-names = "pdm-active", "pdm-sleep";
+            pinctrl-0 = <&pdm_active>;
+            pinctrl-1 = <&pdm_sleep>;
+        };
+    };

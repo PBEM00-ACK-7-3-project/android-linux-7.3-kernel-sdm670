@@ -351,6 +351,28 @@ int serdev_device_set_parity(struct serdev_device *serdev,
 }
 EXPORT_SYMBOL_GPL(serdev_device_set_parity);
 
+/**
+ * serdev_device_set_stopbits() - explicitly configure one or two stop bits
+ * @serdev: serdev device, which must be open
+ * @stopbits: number of stop bits (1 or 2)
+ *
+ * Return: 0 on success, -EINVAL for an invalid count, or -EOPNOTSUPP if the
+ * controller cannot configure stop bits. Clients not calling this function
+ * retain their controller's existing defaults.
+ */
+int serdev_device_set_stopbits(struct serdev_device *serdev, unsigned int stopbits)
+{
+	struct serdev_controller *ctrl = serdev->ctrl;
+
+	if (stopbits != 1 && stopbits != 2)
+		return -EINVAL;
+	if (!ctrl || !ctrl->ops->set_stopbits)
+		return -EOPNOTSUPP;
+
+	return ctrl->ops->set_stopbits(ctrl, stopbits);
+}
+EXPORT_SYMBOL_GPL(serdev_device_set_stopbits);
+
 void serdev_device_wait_until_sent(struct serdev_device *serdev, long timeout)
 {
 	struct serdev_controller *ctrl = serdev->ctrl;

@@ -2951,6 +2951,14 @@ config SND_SOC_LPASS_TX_MACRO
 
 endmenu
 
+config SND_SOC_IA6XX_UART
+	tristate "Knowles IA6xx UART-controlled PDM microphone"
+	depends on SERIAL_DEV_BUS && COMMON_CLK
+	select FW_LOADER
+	help
+	  Load IA6xx firmware over UART and control its special PDM recording
+	  path as an ASoC auxiliary component.
+
 config SND_SOC_AK4376
 	tristate "Asahi Kasei AK4376 headphone DAC codec"
 	depends on I2C

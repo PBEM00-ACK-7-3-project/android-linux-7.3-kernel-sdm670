@@ -207,6 +207,30 @@ static int ttyport_set_parity(struct serdev_controller *ctrl,
 	return 0;
 }
 
+static int ttyport_set_stopbits(struct serdev_controller *ctrl, unsigned int stopbits)
+{
+	struct serport *serport = serdev_controller_get_drvdata(ctrl);
+	struct tty_struct *tty = serport->tty;
+	struct ktermios ktermios;
+
+	if (stopbits != 1 && stopbits != 2)
+		return -EINVAL;
+	if (!test_bit(SERPORT_ACTIVE, &serport->flags))
+		return -ENODEV;
+
+	ktermios = tty->termios;
+	if (stopbits == 2)
+		ktermios.c_cflag |= CSTOPB;
+	else
+		ktermios.c_cflag &= ~CSTOPB;
+
+	tty_set_termios(tty, &ktermios);
+	if ((tty->termios.c_cflag ^ ktermios.c_cflag) & CSTOPB)
+		return -EINVAL;
+
+	return 0;
+}
+
 static void ttyport_wait_until_sent(struct serdev_controller *ctrl, long timeout)
 {
 	struct serport *serport = serdev_controller_get_drvdata(ctrl);
@@ -255,6 +279,7 @@ static const struct serdev_controller_ops ctrl_ops = {
 	.close = ttyport_close,
 	.set_flow_control = ttyport_set_flow_control,
 	.set_parity = ttyport_set_parity,
+	.set_stopbits = ttyport_set_stopbits,
 	.set_baudrate = ttyport_set_baudrate,
 	.wait_until_sent = ttyport_wait_until_sent,
 	.get_tiocm = ttyport_get_tiocm,
