@@ -459,12 +459,17 @@ static int qseecom_free_ce_info(struct qseecom_dev_handle *data,
 static int qseecom_query_ce_info(struct qseecom_dev_handle *data,
 						void *karg);
 
+#ifdef MODULE
+module_param_named(keymaster, qseecom.is_apps_region_protected, int, 0444);
+MODULE_PARM_DESC(keymaster, "androidboot.keymaster value supplied by the module loader");
+#else
 static int get_qseecom_keymaster_status(char *str)
 {
 	get_option(&str, &qseecom.is_apps_region_protected);
 	return 1;
 }
 __setup("androidboot.keymaster=", get_qseecom_keymaster_status);
+#endif
 
 /*
  * Issue a legacy TrustZone syscall through the qcom_scm firmware layer:
@@ -8862,6 +8867,7 @@ static void qseecom_exit(void)
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("QTI Secure Execution Environment Communicator");
+MODULE_IMPORT_NS("DMA_BUF");
 
 module_init(qseecom_init);
 module_exit(qseecom_exit);
