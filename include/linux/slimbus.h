@@ -80,6 +80,10 @@ struct slim_device {
  * @driver: SLIMbus device drivers should initialize name and owner field of
  *	    this structure
  * @id_table: List of SLIMbus devices supported by this driver
+ * @probe_without_laddr: Allow probe to succeed while the device has no logical
+ *	address, for devices powered on demand. The device remains DOWN until an
+ *	address is obtained. The driver must not perform I/O without first
+ *	successfully calling slim_get_logical_addr(). Defaults to false.
  */
 
 struct slim_driver {
@@ -90,6 +94,7 @@ struct slim_driver {
 				 enum slim_device_status s);
 	struct device_driver		driver;
 	const struct slim_device_id	*id_table;
+	bool				probe_without_laddr;
 };
 #define to_slim_driver(d) container_of_const(d, struct slim_driver, driver)
 
@@ -102,7 +107,10 @@ struct slim_driver {
  *		per SLIMbus spec
  * @comp: completion for asynchronous operations, valid only if TID is
  *	  required for transaction, like REQUEST operations.
- *	  Rest of the transactions are synchronous anyway.
+ *	  Rest of the transactions are synchronous anyway. For asynchronous
+ *	  requests, the caller must keep rbuf and comp valid until completion;
+ *	  the message descriptor itself is copied by the core. No timeout or
+ *	  cancellation interface is provided for asynchronous requests.
  */
 struct slim_val_inf {
 	u16			start_offset;

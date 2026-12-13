@@ -5,7 +5,23 @@
 
 #include <linux/slab.h>
 #include <linux/pm_runtime.h>
+#include <linux/refcount.h>
 #include "slimbus.h"
+
+struct slim_async_txn {
+	struct slim_msg_txn txn;
+	struct slim_val_inf msg;
+	refcount_t refs;
+};
+
+static void slim_async_txn_put(struct slim_msg_txn *txn)
+{
+	struct slim_async_txn *async;
+
+	async = container_of(txn, struct slim_async_txn, txn);
+	if (refcount_dec_and_test(&async->refs))
+		kfree(async);
+}
 
 /**
  * slim_msg_response() - Deliver Message response received from a device to the
@@ -26,29 +42,38 @@ void slim_msg_response(struct slim_controller *ctrl, u8 *reply, u8 tid, u8 len)
 	struct slim_msg_txn *txn;
 	struct slim_val_inf *msg;
 	unsigned long flags;
+	bool async;
 
 	spin_lock_irqsave(&ctrl->txn_lock, flags);
 	txn = idr_find(&ctrl->tid_idr, tid);
-	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
-
-	if (txn == NULL)
-		return;
-
-	msg = txn->msg;
-	if (msg == NULL || msg->rbuf == NULL) {
-		dev_err(ctrl->dev, "Got response to invalid TID:%d, len:%d\n",
-				tid, len);
+	if (!txn) {
+		spin_unlock_irqrestore(&ctrl->txn_lock, flags);
 		return;
 	}
 
-	slim_free_txn_tid(ctrl, txn);
+	msg = txn->msg;
+	if (!msg || !msg->rbuf || len > msg->num_bytes ||
+	    (slim_tid_txn(txn->mt, txn->mc) && len != msg->num_bytes)) {
+		spin_unlock_irqrestore(&ctrl->txn_lock, flags);
+		dev_err_ratelimited(ctrl->dev,
+			"Invalid response TID:%d, len:%d\n", tid, len);
+		return;
+	}
+
+	/* The IDR entry owns txn until this copy and completion are finished. */
 	memcpy(msg->rbuf, reply, len);
 	if (txn->comp)
 		complete(txn->comp);
+	async = txn->async;
+	idr_remove(&ctrl->tid_idr, tid);
+	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
 
-	/* Remove runtime-pm vote now that response was received for TID txn */
-	pm_runtime_mark_last_busy(ctrl->dev);
-	pm_runtime_put_autosuspend(ctrl->dev);
+	if (async) {
+		/* Async transactions own their PM vote until response delivery. */
+		pm_runtime_mark_last_busy(ctrl->dev);
+		pm_runtime_put_autosuspend(ctrl->dev);
+		slim_async_txn_put(txn);
+	}
 }
 EXPORT_SYMBOL_GPL(slim_msg_response);
 
@@ -60,7 +85,8 @@ EXPORT_SYMBOL_GPL(slim_msg_response);
  *
  * Return: zero on success with valid txn->tid and error code on failures.
  */
-int slim_alloc_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+static int slim_alloc_txn_tid_internal(struct slim_controller *ctrl,
+				       struct slim_msg_txn *txn, bool async)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -73,8 +99,14 @@ int slim_alloc_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 		return ret;
 	}
 	txn->tid = ret;
+	txn->async = async;
 	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
 	return 0;
+}
+
+int slim_alloc_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+{
+	return slim_alloc_txn_tid_internal(ctrl, txn, false);
 }
 EXPORT_SYMBOL_GPL(slim_alloc_txn_tid);
 
@@ -87,10 +119,20 @@ EXPORT_SYMBOL_GPL(slim_alloc_txn_tid);
 void slim_free_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 {
 	unsigned long flags;
+	bool async = false;
 
 	spin_lock_irqsave(&ctrl->txn_lock, flags);
-	idr_remove(&ctrl->tid_idr, txn->tid);
+	if (idr_find(&ctrl->tid_idr, txn->tid) == txn) {
+		idr_remove(&ctrl->tid_idr, txn->tid);
+		async = txn->async;
+	}
 	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
+
+	if (async) {
+		pm_runtime_mark_last_busy(ctrl->dev);
+		pm_runtime_put_autosuspend(ctrl->dev);
+		slim_async_txn_put(txn);
+	}
 }
 EXPORT_SYMBOL_GPL(slim_free_txn_tid);
 
@@ -110,68 +152,93 @@ EXPORT_SYMBOL_GPL(slim_free_txn_tid);
 int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 {
 	DECLARE_COMPLETION_ONSTACK(done);
-	bool need_tid = false, clk_pause_msg = false;
-	int ret;
+	struct slim_async_txn *async = NULL;
+	bool need_tid, clk_pause_msg = false, put_pm = false;
 	unsigned long time_left;
+	int ret;
 
-	/*
-	 * do not vote for runtime-PM if the transactions are part of clock
-	 * pause sequence
-	 */
+	need_tid = slim_tid_txn(txn->mt, txn->mc);
+	if (need_tid && !txn->msg)
+		return -EINVAL;
+
+	if (need_tid && txn->msg->comp) {
+		/* The caller's transaction/message may be on its stack. */
+		async = kzalloc_obj(*async);
+		if (!async)
+			return -ENOMEM;
+		async->txn = *txn;
+		async->msg = *txn->msg;
+		async->txn.msg = &async->msg;
+		refcount_set(&async->refs, 1);
+		txn = &async->txn;
+	}
+
+	/* Initialize tid before any failure path or controller callback. */
+	txn->tid = 0;
+	/* Do not vote for runtime-PM during the clock pause sequence. */
 	if (ctrl->sched.clk_state == SLIM_CLK_ENTERING_PAUSE &&
-		(txn->mt == SLIM_MSG_MT_CORE &&
-		 txn->mc >= SLIM_MSG_MC_BEGIN_RECONFIGURATION &&
-		 txn->mc <= SLIM_MSG_MC_RECONFIGURE_NOW))
+	    txn->mt == SLIM_MSG_MT_CORE &&
+	    txn->mc >= SLIM_MSG_MC_BEGIN_RECONFIGURATION &&
+	    txn->mc <= SLIM_MSG_MC_RECONFIGURE_NOW)
 		clk_pause_msg = true;
 
 	if (!clk_pause_msg) {
 		ret = pm_runtime_get_sync(ctrl->dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(ctrl->dev);
+			goto out;
+		}
+		put_pm = true;
 		if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
-			dev_err(ctrl->dev, "ctrl wrong state:%d, ret:%d\n",
-				ctrl->sched.clk_state, ret);
-			goto slim_xfer_err;
+			dev_err(ctrl->dev, "ctrl wrong state:%d\n",
+				ctrl->sched.clk_state);
+			ret = -EIO;
+			goto out;
 		}
 	}
-	/* Initialize tid to invalid value */
-	txn->tid = 0;
-	need_tid = slim_tid_txn(txn->mt, txn->mc);
 
 	if (need_tid) {
-		ret = slim_alloc_txn_tid(ctrl, txn);
-		if (ret)
-			return ret;
+		txn->comp = async ? txn->msg->comp : &done;
+		if (async)
+			refcount_inc(&async->refs);
+		ret = slim_alloc_txn_tid_internal(ctrl, txn, !!async);
+		if (ret) {
+			if (async)
+				slim_async_txn_put(txn);
+			goto out;
+		}
 
-		if (!txn->msg->comp)
-			txn->comp = &done;
+		/* The async IDR entry now owns a ref and the PM vote. */
+		if (async)
+			put_pm = false;
 	}
 
 	ret = ctrl->xfer_msg(ctrl, txn);
-	if (ret == -ETIMEDOUT) {
-		slim_free_txn_tid(ctrl, txn);
-	} else if (!ret && need_tid && !txn->msg->comp) {
+	if (!ret && need_tid && !async) {
 		unsigned long ms = txn->rl + HZ;
 
-		time_left = wait_for_completion_timeout(txn->comp,
-							msecs_to_jiffies(ms));
-		if (!time_left) {
+		time_left = wait_for_completion_timeout(&done,
+						msecs_to_jiffies(ms));
+		if (!time_left)
 			ret = -ETIMEDOUT;
-			slim_free_txn_tid(ctrl, txn);
-		}
 	}
+
+	/* Also retire TIDs allocated by controller-specific TX-only ACK paths. */
+	if (txn->tid && (!async || ret))
+		slim_free_txn_tid(ctrl, txn);
 
 	if (ret)
 		dev_err(ctrl->dev, "Tx:MT:0x%x, MC:0x%x, LA:0x%x failed:%d\n",
 			txn->mt, txn->mc, txn->la, ret);
 
-slim_xfer_err:
-	if (!clk_pause_msg && (txn->tid == 0  || ret == -ETIMEDOUT)) {
-		/*
-		 * remove runtime-pm vote if this was TX only, or
-		 * if there was error during this transaction
-		 */
+out:
+	if (put_pm) {
+		/* Synchronous submissions retain their own vote through cancellation. */
 		pm_runtime_mark_last_busy(ctrl->dev);
 		pm_runtime_put_autosuspend(ctrl->dev);
 	}
+	if (async)
+		slim_async_txn_put(txn);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(slim_do_transfer);

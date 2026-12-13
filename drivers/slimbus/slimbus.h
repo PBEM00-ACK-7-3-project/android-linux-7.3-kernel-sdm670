@@ -121,8 +121,9 @@ struct slim_framer {
  * @la: Logical address of the device this message is going to.
  *	(Not used when destination type is broadcast.)
  * @msg: Elemental access message to be read/written
- * @comp: completion if read/write is synchronous, used internally
- *	for tid based transactions.
+ * @comp: completion used internally for tid based transactions.
+ * @async: core-owned heap transaction with a response-owned runtime-PM vote;
+ *	initialized by the transaction allocator, protected by txn_lock.
  */
 struct slim_msg_txn {
 	u8			rl;
@@ -134,6 +135,7 @@ struct slim_msg_txn {
 	u8			la;
 	struct slim_val_inf	*msg;
 	struct	completion	*comp;
+	bool			async;
 };
 
 /* Frequently used message transaction structures */

@@ -130,16 +130,20 @@ static int slim_connect_port_channel(struct slim_stream_runtime *stream,
 	struct slim_val_inf msg = {0, 2, NULL, wbuf, NULL};
 	u8 mc = SLIM_MSG_MC_CONNECT_SOURCE;
 	DEFINE_SLIM_LDEST_TXN(txn, mc, 6, stream->dev->laddr, &msg);
+	int ret;
 
 	if (port->direction == SLIM_PORT_SINK)
 		txn.mc = SLIM_MSG_MC_CONNECT_SINK;
 
 	wbuf[0] = port->id;
 	wbuf[1] = port->ch.id;
-	port->ch.state = SLIM_CH_STATE_ASSOCIATED;
-	port->state = SLIM_PORT_UNCONFIGURED;
+	ret = slim_do_transfer(sdev->ctrl, &txn);
+	if (!ret) {
+		port->ch.state = SLIM_CH_STATE_ASSOCIATED;
+		port->state = SLIM_PORT_UNCONFIGURED;
+	}
 
-	return slim_do_transfer(sdev->ctrl, &txn);
+	return ret;
 }
 
 static int slim_disconnect_port(struct slim_stream_runtime *stream,
@@ -150,12 +154,16 @@ static int slim_disconnect_port(struct slim_stream_runtime *stream,
 	struct slim_val_inf msg = {0, 1, NULL, wbuf, NULL};
 	u8 mc = SLIM_MSG_MC_DISCONNECT_PORT;
 	DEFINE_SLIM_LDEST_TXN(txn, mc, 5, stream->dev->laddr, &msg);
+	int ret;
 
 	wbuf[0] = port->id;
-	port->ch.state = SLIM_CH_STATE_DISCONNECTED;
-	port->state = SLIM_PORT_DISCONNECTED;
+	ret = slim_do_transfer(sdev->ctrl, &txn);
+	if (!ret) {
+		port->ch.state = SLIM_CH_STATE_DISCONNECTED;
+		port->state = SLIM_PORT_DISCONNECTED;
+	}
 
-	return slim_do_transfer(sdev->ctrl, &txn);
+	return ret;
 }
 
 static int slim_deactivate_remove_channel(struct slim_stream_runtime *stream,
@@ -174,7 +182,6 @@ static int slim_deactivate_remove_channel(struct slim_stream_runtime *stream,
 		return ret;
 
 	txn.mc = SLIM_MSG_MC_NEXT_REMOVE_CHANNEL;
-	port->ch.state = SLIM_CH_STATE_REMOVED;
 
 	return slim_do_transfer(sdev->ctrl, &txn);
 }
@@ -206,7 +213,8 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 {
 	struct slim_controller *ctrl = rt->dev->ctrl;
 	struct slim_port *port;
-	int num_ports, i, port_id, prrate;
+	int num_ports, i, port_id, prrate, ret, err;
+	bool unwind_failed = false;
 
 	if (rt->ports) {
 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
@@ -214,6 +222,18 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	}
 
 	num_ports = hweight32(cfg->port_mask);
+	if (!num_ports || !cfg->chs || cfg->ch_count != num_ports ||
+	    cfg->port_mask != (u32)cfg->port_mask || !cfg->rate ||
+	    !ctrl->a_framer || !ctrl->a_framer->superfreq)
+		return -EINVAL;
+
+	prrate = slim_get_prate_code(cfg->rate);
+	if (prrate < 0) {
+		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
+			cfg->rate);
+		return prrate;
+	}
+
 	rt->ports = kzalloc_objs(*port, num_ports);
 	if (!rt->ports)
 		return -ENOMEM;
@@ -222,13 +242,6 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	rt->rate = cfg->rate;
 	rt->bps = cfg->bps;
 	rt->direction = cfg->direction;
-
-	prrate = slim_get_prate_code(cfg->rate);
-	if (prrate < 0) {
-		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
-			cfg->rate);
-		return prrate;
-	}
 
 	if (cfg->rate % ctrl->a_framer->superfreq) {
 		/*
@@ -261,11 +274,32 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		else
 			port->direction = SLIM_PORT_SOURCE;
 
-		slim_connect_port_channel(rt, port);
+		ret = slim_connect_port_channel(rt, port);
+		if (ret)
+			goto disconnect;
 		i++;
 	}
 
 	return 0;
+
+disconnect:
+	/* A failed CONNECT may have reached the device before timing out. */
+	rt->num_ports = i + 1;
+	for (; i >= 0; i--) {
+		err = slim_disconnect_port(rt, &rt->ports[i]);
+		if (err) {
+			unwind_failed = true;
+			dev_err(&rt->dev->dev, "Failed to unwind port %d: %d\n",
+				rt->ports[i].id, err);
+		}
+	}
+	if (!unwind_failed) {
+		kfree(rt->ports);
+		rt->ports = NULL;
+		rt->num_ports = 0;
+	}
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(slim_stream_prepare);
 
@@ -287,7 +321,6 @@ static int slim_define_channel_content(struct slim_stream_runtime *stream,
 
 	wbuf[2] = port->ch.data_fmt | (port->ch.aux_fmt << 4);
 	wbuf[3] = stream->bps/SLIM_SLOT_LEN_BITS;
-	port->ch.state = SLIM_CH_STATE_CONTENT_DEFINED;
 
 	return slim_do_transfer(sdev->ctrl, &txn);
 }
@@ -323,8 +356,6 @@ static int slim_define_channel(struct slim_stream_runtime *stream,
 	else
 		wbuf[3] = stream->bps/SLIM_SLOT_LEN_BITS + 1;
 
-	port->ch.state = SLIM_CH_STATE_DEFINED;
-
 	return slim_do_transfer(sdev->ctrl, &txn);
 }
 
@@ -340,7 +371,6 @@ static int slim_activate_channel(struct slim_stream_runtime *stream,
 	txn.msg->num_bytes = 1;
 	txn.msg->wbuf = wbuf;
 	wbuf[0] = port->ch.id;
-	port->ch.state = SLIM_CH_STATE_ACTIVE;
 
 	return slim_do_transfer(sdev->ctrl, &txn);
 }
@@ -363,15 +393,14 @@ int slim_stream_enable(struct slim_stream_runtime *stream)
 	struct slim_controller *ctrl = stream->dev->ctrl;
 	int ret, i;
 
+	if (!stream->ports || !stream->num_ports)
+		return -EINVAL;
+
 	if (ctrl->enable_stream) {
 		ret = ctrl->enable_stream(stream);
 		if (ret)
 			return ret;
-
-		for (i = 0; i < stream->num_ports; i++)
-			stream->ports[i].ch.state = SLIM_CH_STATE_ACTIVE;
-
-		return ret;
+		goto active;
 	}
 
 	ret = slim_do_transfer(ctrl, &txn);
@@ -382,19 +411,31 @@ int slim_stream_enable(struct slim_stream_runtime *stream)
 	for (i = 0; i < stream->num_ports; i++) {
 		struct slim_port *port = &stream->ports[i];
 
-		slim_define_channel(stream, port);
-		slim_define_channel_content(stream, port);
+		ret = slim_define_channel(stream, port);
+		if (ret)
+			return ret;
+		ret = slim_define_channel_content(stream, port);
+		if (ret)
+			return ret;
 	}
 
 	for (i = 0; i < stream->num_ports; i++) {
-		struct slim_port *port = &stream->ports[i];
-
-		slim_activate_channel(stream, port);
-		port->state = SLIM_PORT_CONFIGURED;
+		ret = slim_activate_channel(stream, &stream->ports[i]);
+		if (ret)
+			return ret;
 	}
 	txn.mc = SLIM_MSG_MC_RECONFIGURE_NOW;
+	ret = slim_do_transfer(ctrl, &txn);
+	if (ret)
+		return ret;
 
-	return slim_do_transfer(ctrl, &txn);
+active:
+	for (i = 0; i < stream->num_ports; i++) {
+		stream->ports[i].ch.state = SLIM_CH_STATE_ACTIVE;
+		stream->ports[i].state = SLIM_PORT_CONFIGURED;
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(slim_stream_enable);
 
@@ -419,19 +460,35 @@ int slim_stream_disable(struct slim_stream_runtime *stream)
 	if (!stream->ports || !stream->num_ports)
 		return -EINVAL;
 
-	if (ctrl->disable_stream)
-		ctrl->disable_stream(stream);
+	if (ctrl->disable_stream) {
+		ret = ctrl->disable_stream(stream);
+		if (ret)
+			return ret;
+		goto removed;
+	}
 
 	ret = slim_do_transfer(ctrl, &txn);
 	if (ret)
 		return ret;
 
-	for (i = 0; i < stream->num_ports; i++)
-		slim_deactivate_remove_channel(stream, &stream->ports[i]);
+	for (i = 0; i < stream->num_ports; i++) {
+		ret = slim_deactivate_remove_channel(stream, &stream->ports[i]);
+		if (ret)
+			return ret;
+	}
 
 	txn.mc = SLIM_MSG_MC_RECONFIGURE_NOW;
+	ret = slim_do_transfer(ctrl, &txn);
+	if (ret)
+		return ret;
 
-	return slim_do_transfer(ctrl, &txn);
+removed:
+	for (i = 0; i < stream->num_ports; i++) {
+		stream->ports[i].ch.state = SLIM_CH_STATE_REMOVED;
+		stream->ports[i].state = SLIM_PORT_DISCONNECTED;
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(slim_stream_disable);
 
@@ -448,13 +505,20 @@ EXPORT_SYMBOL_GPL(slim_stream_disable);
  */
 int slim_stream_unprepare(struct slim_stream_runtime *stream)
 {
-	int i;
+	int i, ret = 0, err;
 
 	if (!stream->ports || !stream->num_ports)
 		return -EINVAL;
 
-	for (i = 0; i < stream->num_ports; i++)
-		slim_disconnect_port(stream, &stream->ports[i]);
+	for (i = 0; i < stream->num_ports; i++) {
+		if (stream->ports[i].ch.state == SLIM_CH_STATE_DISCONNECTED)
+			continue;
+		err = slim_disconnect_port(stream, &stream->ports[i]);
+		if (err && !ret)
+			ret = err;
+	}
+	if (ret)
+		return ret;
 
 	kfree(stream->ports);
 	stream->ports = NULL;
@@ -471,14 +535,17 @@ EXPORT_SYMBOL_GPL(slim_stream_unprepare);
  *
  * This API will un allocate all the memory associated with
  * slim stream runtime, user is not allowed to make an dereference
- * to stream after this call.
+ * to stream after this call. The stream must first be successfully unprepared.
  *
- * Return: zero on success and error code on failure. From ASoC DPCM framework,
- * this state is linked to shutdown() operation.
+ * Return: zero on success, -EBUSY if ports still need cleanup. From ASoC DPCM
+ * framework, this state is linked to shutdown() operation.
  */
 int slim_stream_free(struct slim_stream_runtime *stream)
 {
 	struct slim_device *sdev = stream->dev;
+
+	if (stream->ports)
+		return -EBUSY;
 
 	spin_lock(&sdev->stream_list_lock);
 	list_del(&stream->node);

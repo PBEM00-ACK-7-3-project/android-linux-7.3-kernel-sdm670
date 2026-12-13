@@ -73,6 +73,9 @@ static int slim_device_probe(struct device *dev)
 	ret = slim_get_logical_addr(sbdev);
 	if (!ret) {
 		slim_device_update_status(sbdev, SLIM_DEVICE_STATUS_UP);
+	} else if (sbdrv->probe_without_laddr) {
+		dev_dbg(&sbdev->dev, "Probed without a logical address: %d\n", ret);
+		ret = 0;
 	} else {
 		dev_err(&sbdev->dev, "Failed to get logical address\n");
 		ret = -EPROBE_DEFER;
@@ -425,6 +428,12 @@ static int slim_device_alloc_laddr(struct slim_device *sbdev,
 	int ret;
 
 	mutex_lock(&ctrl->lock);
+	/* Another caller may have assigned the address while we waited. */
+	if (sbdev->is_laddr_valid) {
+		mutex_unlock(&ctrl->lock);
+		return 0;
+	}
+
 	if (ctrl->get_laddr) {
 		ret = ctrl->get_laddr(ctrl, &sbdev->e_addr, &laddr);
 		if (ret < 0)
@@ -524,10 +533,7 @@ EXPORT_SYMBOL_GPL(slim_device_report_present);
  */
 int slim_get_logical_addr(struct slim_device *sbdev)
 {
-	if (!sbdev->is_laddr_valid)
-		return slim_device_alloc_laddr(sbdev, false);
-
-	return 0;
+	return slim_device_alloc_laddr(sbdev, false);
 }
 EXPORT_SYMBOL_GPL(slim_get_logical_addr);
 

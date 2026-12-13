@@ -42,7 +42,6 @@
 		sdhc2 = &sdhc_2; /* SDC2 SD Card slot */
 		serial0 = &qupv3_se12_2uart;
 		i2c1 = &qupv3_se3_i2c;
-		i2c2 = &qupv3_se0_i2c;
 		hsuart0 = &qupv3_se6_4uart;
 	};
 
@@ -1003,25 +1002,27 @@
 
 	thermal_zones: thermal-zones {};
 
-	tsens0: tsens@c222000 {
-		compatible = "qcom,tsens24xx";
-		reg = <0xc222000 0x4>,
-		      <0xc263000 0x1ff>;
-		reg-names = "tsens_srot_physical",
-			    "tsens_tm_physical";
-		interrupts = <0 506 0>, <0 508 0>;
-		interrupt-names = "tsens-upper-lower", "tsens-critical";
+	/* TSENS v2, TM block first then SROT. Sensor counts are the stock
+	 * numbering the thermal zones reference by label and index. */
+	tsens0: thermal-sensor@c263000 {
+		compatible = "qcom,sdm845-tsens", "qcom,tsens-v2";
+		reg = <0xc263000 0x1ff>,
+		      <0xc222000 0x1ff>;
+		#qcom,sensors = <13>;
+		interrupts = <GIC_SPI 506 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 508 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "uplow", "critical";
 		#thermal-sensor-cells = <1>;
 	};
 
-	tsens1: tsens@c223000 {
-		compatible = "qcom,tsens24xx";
-		reg = <0xc223000 0x4>,
-		      <0xc265000 0x1ff>;
-		reg-names = "tsens_srot_physical",
-			    "tsens_tm_physical";
-		interrupts = <0 507 0>, <0 509 0>;
-		interrupt-names = "tsens-upper-lower", "tsens-critical";
+	tsens1: thermal-sensor@c265000 {
+		compatible = "qcom,sdm845-tsens", "qcom,tsens-v2";
+		reg = <0xc265000 0x1ff>,
+		      <0xc223000 0x1ff>;
+		#qcom,sensors = <8>;
+		interrupts = <GIC_SPI 507 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 509 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "uplow", "critical";
 		#thermal-sensor-cells = <1>;
 	};
 
@@ -1212,10 +1213,9 @@
 		reg = <0x62e40000 0x2c000>;
 		interrupts = <0 291 4>;
 
-		/* BAM pipes 9/10: this instance carried no CLO override, so
-		 * the stock default apps pipe_mask 0x3F000007 applies and its
-		 * data bits (16-22) enumerate pipes 9-15. */
-		dmas = <&slimbam_qca 9>, <&slimbam_qca 10>;
+		/* Message queue pipes: NGD_STATUS[9:2] selects RX, then TX.
+		 * The data-port ownership mask does not select these pipes. */
+		dmas = <&slimbam_qca 3>, <&slimbam_qca 4>;
 		dma-names = "rx", "tx";
 
 		iommus = <&apps_smmu 0x1833 0x0>;
@@ -2137,6 +2137,14 @@
 	adsp_pas: remoteproc-adsp {
 		compatible = "qcom,sdm845-adsp-pas";
 
+		/*
+		 * The image set the device actually ships and runs is
+		 * adsp_v1 (mdt + PT_LOAD b02-b28), supplied from lib/firmware
+		 * in the initramfs: the rootfs is unpacked before drivers
+		 * probe, so the request also succeeds after an SSR restart.
+		 */
+		firmware-name = "adsp_v1.mdt";
+
 		interrupts-extended = <&intc 0 162 1>,
 				      <&adsp_smp2p_in 0 1>,
 				      <&adsp_smp2p_in 1 1>,
@@ -2158,10 +2166,14 @@
 		status = "okay";
 
 		glink-edge {
-			interrupts = <0 156 1>;
+			/*
+			 * Values of the stock glink-smem-native-xprt-adsp node:
+			 * doorbell bit 24 (qcom,irq-mask 0x1000000) and SPI 170.
+			 */
+			interrupts = <0 170 1>;
 			label = "lpass";
 			qcom,remote-pid = <2>;
-			mboxes = <&apss_shared 8>;
+			mboxes = <&apss_shared 24>;
 
 			apr {
 				compatible = "qcom,apr-v2";
@@ -2171,16 +2183,19 @@
 				#size-cells = <0>;
 				qcom,intents = <512 20>;
 
+				/*
+				 * Bound as soon as the channel is up, the way the
+				 * stock kernel drove this firmware: no protection
+				 * domain lookup stands between the DSP boot and APR.
+				 */
 				service@3 {
 					reg = <APR_SVC_ADSP_CORE>;
 					compatible = "qcom,q6core";
-					qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
 				};
 
 				q6afe: service@4 {
 					compatible = "qcom,q6afe";
 					reg = <APR_SVC_AFE>;
-					qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
 					q6afedai: dais {
 						compatible = "qcom,q6afe-dais";
 						#address-cells = <1>;
@@ -2192,7 +2207,6 @@
 				q6asm: service@7 {
 					compatible = "qcom,q6asm";
 					reg = <APR_SVC_ASM>;
-					qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
 					q6asmdai: dais {
 						compatible = "qcom,q6asm-dais";
 						#address-cells = <1>;
@@ -2209,12 +2223,23 @@
 				q6adm: service@8 {
 					compatible = "qcom,q6adm";
 					reg = <APR_SVC_ADM>;
-					qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
 					q6routing: routing {
 						compatible = "qcom,q6adm-routing";
 						#sound-dai-cells = <0>;
 					};
 				};
+			};
+
+			/*
+			 * Receive intent pool for the router channel, sized
+			 * after the stock IPC-Router xprt pool: QMI responses
+			 * (servreg domain lists, slim select replies) arrive
+			 * through here and a pool of small 1 KiB intents made
+			 * the DSP stall on oversized fragments.
+			 */
+			ipcrtr {
+				qcom,glink-channels = "IPCRTR";
+				qcom,intents = <2048 5>, <8192 3>, <17408 2>;
 			};
 		};
 	};

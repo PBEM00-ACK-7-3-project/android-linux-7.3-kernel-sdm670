@@ -54,7 +54,19 @@ patternProperties:
 
     properties:
       reg:
-        maxItems: 1
+        items:
+          - minimum: 1
+            maximum: 2
+        description: Local NGD register window, not the physical SLIMbus instance.
+
+      qcom,ngd-instance:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum: [0, 1]
+        description: |
+          Zero-based physical SLIMbus instance selected through the ADSP QMI
+          service. Defaults to reg shifted right by one. Set this when the
+          local NGD register window does not identify the physical bus, for
+          example window 1 on the second (Bluetooth) SLIMbus controller.
 
     unevaluatedProperties: false
 
