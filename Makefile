@@ -460,13 +460,14 @@ HOST_LFS_CFLAGS := $(shell getconf LFS_CFLAGS 2>/dev/null)
 HOST_LFS_LDFLAGS := $(shell getconf LFS_LDFLAGS 2>/dev/null)
 HOST_LFS_LIBS := $(shell getconf LFS_LIBS 2>/dev/null)
 
-# === PBEM00 toolchain pin (2026-11-15, clang23 hard-pin; in-tree build, O=out banned) ===
+# === PBEM00 toolchain pin (in-tree build, O=out banned) ===
 # Toolchain roots are pinned through $(HOME)-relative indirection so the tree
 # carries no machine-absolute paths; point K73_PREBUILTS elsewhere to relocate.
 K73_PREBUILTS	?= $(HOME)/prebuilts
 # LLVM prefix form: CC/LD/AR/LLVM_LINK/NM/OBJCOPY/OBJDUMP/READELF/STRIP/HOSTCC/HOSTCXX
-# all land in the clang23 (r614150, 23.0.1) bin dir; override rejects even `make LLVM=1`/env.
-override LLVM		= $(K73_PREBUILTS)/clang/host/linux-x86/clang-r614150/bin/
+# all land in the clang r596125 (22.0.2) bin dir, the release bazel/constants.scl
+# pins for this branch; override rejects even `make LLVM=1`/env.
+override LLVM		= $(K73_PREBUILTS)/clang/host/linux-x86/clang-r596125/bin/
 
 ifneq ($(LLVM),)
 ifneq ($(filter %/,$(LLVM)),)
@@ -569,20 +570,21 @@ OBJDUMP		= $(CROSS_COMPILE)objdump
 READELF		= $(CROSS_COMPILE)readelf
 STRIP		= $(CROSS_COMPILE)strip
 endif
-# === PBEM00 toolchain pin (2026-11-15, rust hard-pin) ===
-# rust = 1.98.1.p1 (Android Rust Toolchain 16912885, main-kernel; same rustc commit
-# 48a229cea as 1.98.1, rebuilt). Upstream ships NO bindgen in the bundle: bindgen-cli
-# 0.73.2 is self-built (cargo from .p1, tools/_build_k73_bindgen.sh) against clang23's
-# own lib/libclang.so via clang-sys runtime loading -> frontend matches the kernel CC
-# generation (upstream Kleaf/rules_rust equivalent). LIBCLANG_PATH feeds clang-sys.
+# === PBEM00 toolchain pin (rust) ===
+# rust = 1.98.1.p1 (Android Rust Toolchain 16912885), the release bazel/constants.scl
+# pins next to clang r596125: both sides are LLVM 22, so RUSTC_CLANG_LLVM_COMPATIBLE
+# holds and CONFIG_RUST_INLINE_HELPERS stays selectable. Upstream ships NO bindgen in
+# the bundle: bindgen-cli 0.73.2 is self-built with the pinned cargo against the pinned
+# clang's own lib/libclang.so via clang-sys runtime loading -> frontend matches the
+# kernel CC generation (upstream Kleaf/rules_rust equivalent). LIBCLANG_PATH feeds clang-sys.
 override RUSTC		= $(K73_PREBUILTS)/rust-toolchain/linux-x86/1.98.1.p1/bin/rustc
 override RUSTDOC	= $(K73_PREBUILTS)/rust-toolchain/linux-x86/1.98.1.p1/bin/rustdoc
 override RUSTFMT	= $(K73_PREBUILTS)/rust-toolchain/linux-x86/1.98.1.p1/bin/rustfmt
 override CLIPPY_DRIVER	= $(K73_PREBUILTS)/rust-toolchain/linux-x86/1.98.1.p1/bin/clippy-driver
-override BINDGEN	= $(K73_PREBUILTS)/bindgen/clang23/bin/bindgen
+override BINDGEN	= $(K73_PREBUILTS)/bindgen/clang22/bin/bindgen
 override HOSTRUSTC	= $(K73_PREBUILTS)/rust-toolchain/linux-x86/1.98.1.p1/bin/rustc
 override PAHOLE		= $(K73_PREBUILTS)/pahole/pahole
-override LIBCLANG_PATH	= $(K73_PREBUILTS)/clang/host/linux-x86/clang-r614150/lib
+override LIBCLANG_PATH	= $(K73_PREBUILTS)/clang/host/linux-x86/clang-r596125/lib
 export LIBCLANG_PATH
 RESOLVE_BTFIDS	= $(objtree)/tools/bpf/resolve_btfids/resolve_btfids
 LEX		= flex
