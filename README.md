@@ -1,6 +1,6 @@
 # PBEM00（OPPO R17）7.3 内核移植
 
-本仓是 Android Common Kernel `android18-7.3-lts`（Linux 7.3.1）的 PBEM00 移植树，目标设备为 OPPO R17（PBEM00，Snapdragon 670 / SDM670 + PM660/PM660A）。
+本仓是 Android Common Kernel `android18-7.3-lts`（Linux 7.3.x）的 PBEM00 移植树，目标设备为 OPPO R17（PBEM00，Snapdragon 670 / SDM670 + PM660/PM660A）。
 
 ## 分支
 
