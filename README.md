@@ -1,56 +1,72 @@
-# PBEM00（OPPO R17）7.3 内核移植
+# OPPO R17 · SDM670 内核
 
-本仓是 Android Common Kernel `android18-7.3-lts`（Linux 7.3.x）的 PBEM00 移植树，目标设备为 OPPO R17（PBEM00，Snapdragon 670 / SDM670 + PM660/PM660A）。
+这是 OPPO R17（PBEM00）的 arm64 内核移植树。开发使用 `android18-7.3-lts`，对照上游时使用 [`android18-7.3-lts-pure`](https://github.com/PBEM00-ACK-7-3-project/android-linux-7.3-kernel-sdm670/tree/android18-7.3-lts-pure)。分支名中的 `android18` 指 ACK 基线；配套的 Android 用户空间目标是 LineageOS 24.0（Android 17）。
 
-## 分支
+## 先定位改动
 
-| 分支 | 说明 |
-|---|---|
-| `android18-7.3-lts` | 移植分支，包含 PBEM00 设备树、板级驱动与 `gki_defconfig` 改动 |
-| `android18-7.3-lts-pure` | 上游基线分支，不包含 PBEM00 移植改动 |
+- [gki_defconfig](arch/arm64/configs/gki_defconfig) 是配置入口。最终启用的选项以构建生成的 `.config` 为准。
+- [SoC 基础设备树](arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-soc.dts) 与 [板级叠加层](arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-overlay.dtso) 分别生成 DTB 和 DTBO。[同目录](arch/arm64/boot/dts/qcom/pbem00/) 下的 `.dtsi` 按显示、触控、充电、音频和 USB 等功能拆分。
+- 驱动修改还需核对绑定、对应的配置项和模块依赖。Android 服务和产品配置在 [设备仓](https://github.com/PBEM00-ACK-7-3-project/android_device_oppo_PBEM00) 维护。
 
-## 移植内容
+## 准备工具链
 
-- 设备树位于 `arch/arm64/boot/dts/qcom/pbem00/`，其中 `dtsinclude/` 提供 CLO dt-bindings 头文件，构建时优先于主线同名头文件。
-  - `sdm670-oppo-pbem00-soc.dtb`：SoC 基础设备树，作为启动设备树使用。
-  - `sdm670-oppo-pbem00-overlay.dtbo`：板级叠加层，由 ABL 在启动时匹配并叠加到基础设备树上。
-- 内核配置入口为 `arch/arm64/configs/gki_defconfig`。
-- 树内驱动包含 PBEM00 平台适配，涉及电源与充电（SMBX、BQ27411、RRADC）、触控（RMI4）、音频（WCD934x、Q6 DSP、SLIMBUS/NGD、AK4376/TFA98xx）、蓝牙（WCN3990 HCI/BTFM）、显示与 GPU、USB（DWC3）、QRTR/QMI/PDR 及远端处理器启动等子系统。
+使用 x86-64 Linux，在支持符号链接、大小写和可执行位的文件系统上构建。WSL 2 用户建议把源码和工具链放在 Linux 家目录。宿主需要 GNU make、C/C++ 构建工具、Python 3、bc、bison、flex、pkg-config、OpenSSL 和 ELF 开发库等。
 
-## 工具链
+[版本常量](bazel/constants.scl) 给出工具链版本；[顶层 Makefile](Makefile) 用 `override` 指定实际路径。默认根目录是 `$HOME/prebuilts`，也可以导出 `K73_PREBUILTS` 指向另一处**绝对路径**。只修改系统 `PATH` 或传 `LLVM=1` 不会替换这些工具。
 
-工具链版本以 `bazel/constants.scl` 为准：clang `r596125`、rustc `1.98.1.p1`。需要与上述版本一致的 AOSP 预编译 LLVM 与 Rust 工具链（`prebuilts/clang/host/linux-x86/clang-r596125`、`prebuilts/rust/linux-x86/1.98.1.p1`）、针对同版 libclang 构建的 bindgen-cli `0.73.2`，以及生成 BTF 所需的 `pahole`（1.25）。系统 clang 不在支持范围内。
+| 相对 `K73_PREBUILTS` 的路径 | 要求 |
+| --- | --- |
+| `clang/host/linux-x86/clang-r596125/` | [Android LLVM r596125](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/24f6725679e2ceb056644b5529dd1d9ee6c470a9/clang-r596125/)，保留 `bin/` 和 `lib/libclang.so` |
+| `rust-toolchain/linux-x86/1.98.1.p1/` | [Android Rust，构建 16912885](https://android.googlesource.com/platform/prebuilts/rust-toolchain/linux-x86/+/5d569fbd64a5319fa0bb0ed5293ec059060865fe/1.98.1.p1/)，包括 Cargo 和 Rust 标准库源码 |
+| `bindgen/clang22/bin/bindgen` | 用上面这套 Cargo 和 libclang 构建的 `bindgen-cli 0.73.2` |
+| `pahole/pahole` | `pahole` 1.25，用于生成 BTF |
 
-## 构建
+准备好 LLVM、Rust 和 pahole 后，首次安装 bindgen。以下环境变量只在子 shell 中生效：
 
 ```sh
-AOSP=/path/to/android-source
-export PATH="$AOSP/prebuilts/clang/host/linux-x86/clang-r596125/bin:$PATH"
-export RUSTC="$AOSP/prebuilts/rust/linux-x86/1.98.1.p1/bin/rustc"
-export BINDGEN="<bindgen-cli-0.73.2>"
-export PAHOLE="<pahole-1.25>"
-
-make ARCH=arm64 LLVM=1 gki_defconfig
-make ARCH=arm64 LLVM=1 -j"$(nproc)" Image.gz dtbs
+(
+  set -eu
+  p=${K73_PREBUILTS:-"$HOME/prebuilts"}
+  llvm="$p/clang/host/linux-x86/clang-r596125"
+  rust="$p/rust-toolchain/linux-x86/1.98.1.p1"
+  export PATH="$rust/bin:$llvm/bin:$PATH" LIBCLANG_PATH="$llvm/lib"
+  clang --version
+  rustc -Vv
+  "$p/pahole/pahole" --version
+  cargo install --locked --version '=0.73.2' --root "$p/bindgen/clang22" bindgen-cli
+)
 ```
 
-构建产物：
+## 在源码树内构建
 
-- `arch/arm64/boot/Image.gz`
-- `arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-soc.dtb`
-- `arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-overlay.dtbo`
+在干净检出的内核仓根目录运行，不要传 `O=out` 或设置 `KBUILD_OUTPUT`。已有自定义 `.config` 时先备份，`gki_defconfig` 会重新生成配置。
 
-配置为模块的驱动通过 `modules` 目标构建，可使用 `modules_install` 配合 `INSTALL_MOD_PATH` 安装到指定目录。
+注意宿主的 **Zstd 调试信息支持**。本分支启用了 `CONFIG_DEBUG_INFO_COMPRESSED_ZSTD`，`gendwarfksyms` 和 `pahole` 使用的 `libdw`、`libelf` 都要能读取这种格式。Ubuntu 22.04 自带的 elfutils 0.186 会在 `rust/core.o` 报 `dwarf_get_units failed: no debugging information?`。若将启用 Zstd 的 elfutils 0.192 单独安装到 `$HOME/prebuilts/host/elfutils-0.192`，可在专用构建终端设置 `export LD_LIBRARY_PATH="$HOME/prebuilts/host/elfutils-0.192/lib"`，无需替换系统库或关闭符号版本检查。
 
-## 与 LineageOS 设备树的关系
+```sh
+make ARCH=arm64 LLVM=1 rustavailable
+make ARCH=arm64 LLVM=1 gki_defconfig
+grep -E '^CONFIG_(ARCH_QCOM|RUST|RUST_INLINE_HELPERS|MODULES|MODVERSIONS|DEBUG_INFO_BTF)=y$' .config
+make ARCH=arm64 LLVM=1 -j"${JOBS:-4}" Image.gz dtbs modules
+make -s ARCH=arm64 LLVM=1 kernelrelease
+```
 
-PBEM00 的 LineageOS 24.0 设备树（[android_device_oppo_PBEM00](https://github.com/PBEM00-ACK-7-3-project/android_device_oppo_PBEM00)）通过预编译仓 [sdm670-kernel-prebuilts](https://github.com/PBEM00-ACK-7-3-project/sdm670-kernel-prebuilts) 使用本树的内核与设备树产物：
+若 `rustavailable` 失败，先核对构建号、`libclang.so` 和 `rust-src`，不要用系统 Clang 混编。内存有限时可降低 `JOBS`。如果只改了硬件描述，生成配置后可以先单独构建本机型的两个目标：
 
-- `Image.gz`
-- `dtbs/soc.dtb`（即 `sdm670-oppo-pbem00-soc.dtb`）
+```sh
+make ARCH=arm64 LLVM=1 -j4 qcom/pbem00/sdm670-oppo-pbem00-soc.dtb \
+  qcom/pbem00/sdm670-oppo-pbem00-overlay.dtbo
+```
 
-修改内核或设备树后需同步更新该预编译仓。
+## 交付给 Android 侧
 
-## 许可
+| 这次构建的输出 | 用途 |
+| --- | --- |
+| `arch/arm64/boot/Image.gz` | [预编译仓](https://github.com/PBEM00-ACK-7-3-project/sdm670-kernel-prebuilts) 的 `Image.gz` |
+| `arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-soc.dtb` | 同仓的 `dtbs/soc.dtb` |
+| `arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-overlay.dtbo` | 板级叠加层，单独核对打包方式，不替代基础 DTB |
+| `*.ko` 与 `Module.symvers` | 按同批内核版本与符号信息核验模块，避免与旧批次混配 |
 
-本仓代码以根目录 `COPYING` 所列许可（GPL-2.0）为准，各文件与第三方组件保留原有许可与版权声明。
+请记录源码提交、工作树状态、最终 `.config`、工具链构建号和产物摘要。生成这些文件并不等于已经完成 `boot.img` 装配或实机验收。
+
+Linux 许可见 [COPYING](COPYING)，各文件保留原有 SPDX 标识及版权声明。通用内核文档入口见 [上游 README](README)。
