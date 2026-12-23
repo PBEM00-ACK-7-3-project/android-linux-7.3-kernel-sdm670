@@ -19,7 +19,16 @@
 | `clang/host/linux-x86/clang-r596125/` | [Android LLVM r596125](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/24f6725679e2ceb056644b5529dd1d9ee6c470a9/clang-r596125/)，保留 `bin/` 和 `lib/libclang.so` |
 | `rust-toolchain/linux-x86/1.98.1.p1/` | [Android Rust，构建 16912885](https://android.googlesource.com/platform/prebuilts/rust-toolchain/linux-x86/+/5d569fbd64a5319fa0bb0ed5293ec059060865fe/1.98.1.p1/)，包括 Cargo 和 Rust 标准库源码 |
 | `bindgen/clang22/bin/bindgen` | 用上面这套 Cargo 和 libclang 构建的 `bindgen-cli 0.73.2` |
-| `pahole/pahole` | `pahole` 1.25，用于生成 BTF |
+| `pahole/pahole` | 用于生成 BTF。Ubuntu 26.04 上使用 `pahole` 1.31（软件包 `pahole`） |
+
+本配置下，`pahole` 1.25 处理 `vmlinux` 时会报 `Reached the limit of per-CPU variables: 4096`。即使退出码是 0，它也可能没有生成 `.BTF.1`，导致下一步 `resolve_btfids` 找不到文件。请使用支持该规模的版本，保留内核和模块的 BTF。若已安装 Ubuntu 26.04 的 `pahole`，可按以下方式接入；`ln` 不会覆盖已有文件：
+
+```sh
+p=${K73_PREBUILTS:-"$HOME/prebuilts"}
+/usr/bin/pahole --version
+mkdir -p "$p/pahole"
+ln -sT /usr/bin/pahole "$p/pahole/pahole"
+```
 
 准备好 LLVM、Rust 和 pahole 后，首次安装 bindgen。以下环境变量只在子 shell 中生效：
 
