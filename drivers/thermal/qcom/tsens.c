@@ -1223,9 +1223,18 @@ static const struct of_device_id tsens_table[] = {
 };
 MODULE_DEVICE_TABLE(of, tsens_table);
 
+static int tsens_set_emul_temp(struct thermal_zone_device *tz, int temp)
+{
+	/* The hardware compares the trip window against the real temperature.
+	 * A window based on an emulated reading can leave the IRQ asserted.
+	 */
+	return temp ? -EOPNOTSUPP : 0;
+}
+
 static const struct thermal_zone_device_ops tsens_of_ops = {
 	.get_temp = tsens_get_temp,
 	.set_trips = tsens_set_trips,
+	.set_emul_temp = tsens_set_emul_temp,
 };
 
 static int tsens_register_irq(struct tsens_priv *priv, char *irqname,
