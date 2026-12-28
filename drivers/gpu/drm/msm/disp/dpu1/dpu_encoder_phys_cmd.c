@@ -387,14 +387,11 @@ static void dpu_encoder_phys_cmd_tearcheck_config(
 	tc_cfg.vsync_count = vsync_hz /
 				(mode->vtotal * drm_mode_vrefresh(mode));
 
-	/* Use internal ping-pong TE pacing (hw_vsync_mode=0) at
-	 * vsync_hz/(vtotal*vrefresh) resolution, with sync_cfg_height
-	 * configured from DT or defaulting outside the active height. */
-	tc_cfg.hw_vsync_mode = 0;
-	if (phys_enc->te_sync_height > mode->vdisplay)
-		tc_cfg.sync_cfg_height = phys_enc->te_sync_height;
-	else
-		tc_cfg.sync_cfg_height = 0x0A1D;
+	/* Follow the selected TE source from the first kickoff. Allow two
+	 * frame periods before the counter wraps if a panel TE is missed.
+	 */
+	tc_cfg.hw_vsync_mode = 1;
+	tc_cfg.sync_cfg_height = mode->vtotal * 2;
 	tc_cfg.vsync_init_val = mode->vdisplay;
 	tc_cfg.sync_threshold_start = DEFAULT_TEARCHECK_SYNC_THRESH_START;
 	tc_cfg.sync_threshold_continue = DEFAULT_TEARCHECK_SYNC_THRESH_CONTINUE;

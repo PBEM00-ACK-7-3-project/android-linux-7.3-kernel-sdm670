@@ -12,16 +12,10 @@
  * restore block below puts the indices this file uses back to their
  * mainline values; being last, it cannot affect any other node in this
  * translation unit.
- * RPMH_REGULATOR_LEVEL_* is deliberately NOT restored: every rpmhpd opp
- * table in this tree votes the CLO +1 encoding.
  */
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
-/* qcom-rpmpd.h is deliberately NOT included: it would redefine
- * RPMH_REGULATOR_LEVEL_* with raw (non +1) values over this tree's CLO
- * encoding.  The rpmhpd index used below, 2, is SDM670_CX. */
-
 /* ---- mainline clock-index restore (CLO shadow -> upstream value) ---- */
 #undef DISP_CC_MDSS_AHB_CLK
 #define DISP_CC_MDSS_AHB_CLK		0	/* same */
@@ -240,13 +234,6 @@
 			qcom,mdss-dsi-t-clk-pre = <0x35>;
 			qcom,mdss-dsi-t-clk-post = <0x0e>;
 
-			/*
-			 * Line inside the frame at which the display
-			 * controller raises the tear event that completes
-			 * the tear check on its own.
-			 */
-			qcom,mdss-dsi-te-sync-height = <0x0924>;
-
 			/* Panel-specific D-PHY lane timing parameters. */
 			qcom,mdss-dsi-panel-phy-timings = [00 22 09 09 25 23 09 09
 				06 03 04 00];
@@ -273,9 +260,8 @@
 					mdss_dsi0_out: endpoint {
 						remote-endpoint = <&panel_in>;
 						data-lanes = <0 1 2 3>;
-						/* Drive ping-pong TE pacing from the WD timer0 heartbeat
-						 * sourced by the 19.2 MHz vsync clock. */
-						qcom,te-source = "timer0";
+						/* AMS641RW01 DCS TE on GPIO10, not the free-running WD timer. */
+						qcom,te-source = "mdp_vsync_p";
 					};
 				};
 			};
@@ -497,6 +483,7 @@
 		iommus = <&adreno_smmu 0>;
 
 		operating-points-v2 = <&gpu_opp_table>;
+		#cooling-cells = <2>;
 
 		qcom,gmu = <&gmu>;
 
@@ -513,76 +500,72 @@
 		gpu_opp_table: opp-table {
 			compatible = "operating-points-v2";
 
-			/* opp-level uses this tree's CLO +1 encoding, see
-			 * the header comment.  opp-supported-hw follows the
-			 * upstream per-speedbin gating. */
-
 			opp-780000000 {
 				opp-hz = /bits/ 64 <780000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
+				opp-level = <RPMH_ARC_LEVEL(TURBO_L1)>;
 				opp-peak-kBps = <7216000>;
 				opp-supported-hw = <0x8>;
 			};
 
 			opp-750000000 {
 				opp-hz = /bits/ 64 <750000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+				opp-level = <RPMH_ARC_LEVEL(TURBO)>;
 				opp-peak-kBps = <7216000>;
 				opp-supported-hw = <0x8>;
 			};
 
 			opp-700000000 {
 				opp-hz = /bits/ 64 <700000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+				opp-level = <RPMH_ARC_LEVEL(TURBO)>;
 				opp-peak-kBps = <7216000>;
 				opp-supported-hw = <0x4>;
 			};
 
 			opp-650000000 {
 				opp-hz = /bits/ 64 <650000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
+				opp-level = <RPMH_ARC_LEVEL(NOM_L1)>;
 				opp-peak-kBps = <7216000>;
 				opp-supported-hw = <0xc>;
 			};
 
 			opp-565000000 {
 				opp-hz = /bits/ 64 <565000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+				opp-level = <RPMH_ARC_LEVEL(NOM)>;
 				opp-peak-kBps = <7216000>;
 				opp-supported-hw = <0xc>;
 			};
 
 			opp-504000000 {
 				opp-hz = /bits/ 64 <504000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+				opp-level = <RPMH_ARC_LEVEL(NOM)>;
 				opp-peak-kBps = <7216000>;
 				opp-supported-hw = <0x2>;
 			};
 
 			opp-430000000 {
 				opp-hz = /bits/ 64 <430000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+				opp-level = <RPMH_ARC_LEVEL(SVS_L1)>;
 				opp-peak-kBps = <7216000>;
 				opp-supported-hw = <0xf>;
 			};
 
 			opp-355000000 {
 				opp-hz = /bits/ 64 <355000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
+				opp-level = <RPMH_ARC_LEVEL(SVS)>;
 				opp-peak-kBps = <6220000>;
 				opp-supported-hw = <0xf>;
 			};
 
 			opp-267000000 {
 				opp-hz = /bits/ 64 <267000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+				opp-level = <RPMH_ARC_LEVEL(LOW_SVS)>;
 				opp-peak-kBps = <4068000>;
 				opp-supported-hw = <0xf>;
 			};
 
 			opp-180000000 {
 				opp-hz = /bits/ 64 <180000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_MIN_SVS>;
+				opp-level = <RPMH_ARC_LEVEL(MIN_SVS)>;
 				opp-peak-kBps = <1804000>;
 				opp-supported-hw = <0xf>;
 			};
@@ -620,7 +603,7 @@
 
 			opp-200000000 {
 				opp-hz = /bits/ 64 <200000000>;
-				opp-level = <RPMH_REGULATOR_LEVEL_MIN_SVS>;
+				opp-level = <RPMH_ARC_LEVEL(MIN_SVS)>;
 			};
 		};
 	};
