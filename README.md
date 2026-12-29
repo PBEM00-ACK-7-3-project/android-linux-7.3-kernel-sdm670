@@ -8,6 +8,12 @@
 - [SoC 基础设备树](arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-soc.dts) 与 [板级叠加层](arch/arm64/boot/dts/qcom/pbem00/sdm670-oppo-pbem00-overlay.dtso) 分别生成 DTB 和 DTBO。[同目录](arch/arm64/boot/dts/qcom/pbem00/) 下的 `.dtsi` 按显示、触控、充电、音频和 USB 等功能拆分。
 - 驱动修改还需核对绑定、对应的配置项和模块依赖。Android 服务和产品配置在 [设备仓](https://github.com/PBEM00-ACK-7-3-project/android_device_oppo_PBEM00) 维护。
 
+## USB 与 Type-C
+
+PBEM00 使用 [`qcom_pmic_typec_port_smb2.c`](drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_smb2.c) 驱动 PM660 的 SMB2 Type-C 寄存器，不能套用 SMB5 的角色与状态位。TCPM 负责数据角色和 VBUS；已连接且方向不变的 `set_cc()` 原地更新角色命令，不能把 PD 启动时的重复 Rp 设置变成一次拔插。全新的检测周期和真正的方向切换仍保留硬件 idle/restart 序列，普通 Rd/Open 作为合法状态解析。
+
+[`gki_defconfig`](arch/arm64/configs/gki_defconfig) 启用 `CONFIG_USB_CONFIGFS_RNDIS`，与已有的 NCM、MIDI 和 FunctionFS 配套，供 Android 17 的 [TCPM / ConfigFS AIDL 服务](https://github.com/PBEM00-ACK-7-3-project/android_device_oppo_PBEM00/tree/lineage-24.0/usb) 使用。Gadget 用途和 OTG 存储规则在设备仓维护；不要通过常供电或绕开过流保护修补角色切换问题。
+
 ## 准备工具链
 
 使用 x86-64 Linux，在支持符号链接、大小写和可执行位的文件系统上构建。WSL 2 用户建议把源码和工具链放在 Linux 家目录。宿主需要 GNU make、C/C++ 构建工具、Python 3、bc、bison、flex、pkg-config、OpenSSL 和 ELF 开发库等。
