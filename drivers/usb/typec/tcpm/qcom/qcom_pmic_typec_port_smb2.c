@@ -43,6 +43,7 @@
 
 #define TYPE_C_STATUS_2				0x0C
 #define DFP_TYPEC_MASK				GENMASK(3, 0)
+#define DFP_RD_OPEN_BIT				BIT(3)
 #define DFP_RD_RA_VCONN_BIT			BIT(2)
 #define DFP_RD_RD_BIT				BIT(1)
 #define DFP_RA_RA_BIT				BIT(0)
@@ -245,6 +246,7 @@ static int smb2_port_get_cc(struct tcpc_dev *tcpc,
 			*cc2 = TYPEC_CC_RA;
 			val = TYPEC_CC_RD;
 			break;
+		case DFP_RD_OPEN_BIT:
 		case DFP_RD_RD_BIT:
 		case DFP_RA_RA_BIT:
 			val = TYPEC_CC_RD;
@@ -285,18 +287,32 @@ done:
 	return ret;
 }
 
-/* The FSM only raises the CC interrupt on a real state transition, so a
- * role programmed while the port is already attached would never be
- * reported to tcpm (its own PORT_RESET ignores CC changes and then waits
- * for one). Every role (re)start therefore parks the FSM in idle first,
- * the same sequence the vendor driver uses to switch roles. */
-static int smb2_port_role_restart(struct pmic_typec_port_smb2 *port,
-				   unsigned int val)
+/*
+ * A fresh detection cycle needs an idle transition to raise a CC interrupt
+ * after TCPM's PORT_RESET. Reapplying the active Rd/Rp from set_cc(), however,
+ * must not reset the FSM: TCPM also does this during source PD startup.
+ */
+static int smb2_port_set_role(struct pmic_typec_port_smb2 *port,
+			      unsigned int val, bool force_restart)
 {
 	unsigned int reg = port->base + TYPE_C_INTRPT_ENB_SOFTWARE_CTRL;
+	unsigned int stat;
+	bool source;
 	int rc;
 
 	guard(mutex)(&port->role_lock);
+
+	if (!force_restart) {
+		rc = smb2_port_read_status4(port, &stat);
+		if (rc)
+			return rc;
+
+		source = !!(stat & UFP_DFP_MODE_STATUS_BIT);
+		if ((stat & CC_ATTACHED_BIT) &&
+		    source == (val == DFP_EN_CMD_BIT))
+			return regmap_update_bits(port->regmap, reg,
+						  TYPEC_POWER_ROLE_CMD_MASK, val);
+	}
 
 	rc = regmap_update_bits(port->regmap, reg, TYPEC_POWER_ROLE_CMD_MASK,
 				TYPEC_DISABLE_CMD_BIT);
@@ -343,7 +359,7 @@ static int smb2_port_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
 		return -EINVAL;
 	}
 
-	rc = smb2_port_role_restart(port, val);
+	rc = smb2_port_set_role(port, val, false);
 	dev_dbg(port->dev, "set_cc: cc %d role 0x%x rc %d\n", cc, val, rc);
 	return rc;
 }
@@ -405,7 +421,7 @@ static int smb2_port_start_toggling(struct tcpc_dev *tcpc,
 		break;
 	}
 
-	return smb2_port_role_restart(port, val);
+	return smb2_port_set_role(port, val, true);
 }
 
 static int smb2_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool sink)
