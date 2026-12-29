@@ -232,12 +232,31 @@ static void rmi_i2c_unregister_transport(void *data)
 	rmi_unregister_transport_device(&rmi_i2c->xport);
 }
 
+static int rmi_i2c_check_panel(struct device *dev)
+{
+	struct device_node *panel_node;
+	struct drm_panel *panel;
+
+	panel_node = of_parse_phandle(dev->of_node, "panel", 0);
+	if (!panel_node)
+		return dev_err_probe(dev, -ENODEV, "Invalid panel phandle\n");
+
+	panel = of_drm_find_panel(panel_node);
+	of_node_put(panel_node);
+	if (IS_ERR(panel))
+		return dev_err_probe(dev, PTR_ERR(panel), "Failed to find panel\n");
+
+	drm_panel_put(panel);
+	return 0;
+}
+
 static int rmi_i2c_probe(struct i2c_client *client)
 {
 	struct rmi_device_platform_data *pdata;
 	struct rmi_device_platform_data *client_pdata =
 					dev_get_platdata(&client->dev);
 	struct rmi_i2c_xport *rmi_i2c;
+	bool panel_follower;
 	int error;
 
 	rmi_i2c = devm_kzalloc(&client->dev, sizeof(struct rmi_i2c_xport),
@@ -259,6 +278,19 @@ static int rmi_i2c_probe(struct i2c_client *client)
 		dev_err(&client->dev,
 			"adapter does not support required functionality\n");
 		return -ENODEV;
+	}
+
+	/*
+	 * Binding an RMI child retriggers deferred probes. Check the panel
+	 * before powering up and creating children so that a missing panel
+	 * cannot make this transport trigger its own retry.
+	 */
+	panel_follower = IS_REACHABLE(CONFIG_DRM) &&
+			 drm_is_panel_follower(&client->dev);
+	if (panel_follower && dev_of_node(&client->dev)) {
+		error = rmi_i2c_check_panel(&client->dev);
+		if (error)
+			return error;
 	}
 
 	rmi_i2c->supplies[0].supply = "vdd";
@@ -339,7 +371,7 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	 * only reliable screen-state hook.  DT2W hands the wake role to
 	 * the panel follower machine via the standard wakeup sysfs knob.
 	 */
-	if (drm_is_panel_follower(&client->dev)) {
+	if (panel_follower) {
 		rmi_i2c->is_panel_follower = true;
 		device_set_wakeup_capable(&client->dev, true);
 		rmi_i2c->panel_follower.funcs = &rmi_i2c_panel_follower_funcs;
@@ -347,7 +379,8 @@ static int rmi_i2c_probe(struct i2c_client *client)
 		error = devm_drm_panel_add_follower(&client->dev,
 						    &rmi_i2c->panel_follower);
 		if (error)
-			return error;
+			return dev_err_probe(&client->dev, error,
+					     "Failed to add panel follower\n");
 	}
 
 	return 0;
