@@ -89,10 +89,12 @@ static DEFINE_MUTEX(tfa98xx_mutex);
 static LIST_HEAD(tfa98xx_device_list);
 static int tfa98xx_device_count = 0;
 static int tfa98xx_sync_count = 0;
+/* Immutable after publication, until the last I2C device is detached. */
 static LIST_HEAD(profile_list);        /* list of user selectable profiles */
+static bool tfa98xx_profiles_ready;
 static int tfa98xx_mixer_profiles = 0; /* number of user selectable profiles */
 static int tfa98xx_mixer_profile = 0;  /* current mixer profile */
-static struct snd_kcontrol_new* tfa98xx_controls;
+static struct tfa98xx* tfa98xx_controls_owner;
 static nxpTfaContainer_t* tfa98xx_container = NULL;
 
 static int tfa98xx_kmsg_regs = 0;
@@ -1589,20 +1591,25 @@ static void tfa98xx_debug_remove(struct tfa98xx* tfa98xx) {
 }
 
 /* copies the profile basename (i.e. part until .) into buf */
-static void get_profile_basename(char* buf, char* profile) {
-    int cp_len = 0, idx = 0;
-    char* pch;
+static int get_profile_basename(char* buf, const char* profile) {
+    size_t len;
 
-    pch = strchr(profile, '.');
-    idx = pch - profile;
-    cp_len = (pch != NULL) ? idx : (int)strlen(profile);
-    memcpy(buf, profile, cp_len);
-    buf[cp_len] = 0;
+    if (!profile) return -EINVAL;
+    for (len = 0; len < MAX_CONTROL_NAME; len++) {
+        if (!profile[len] || profile[len] == '.') break;
+    }
+    if (!len || len >= MAX_CONTROL_NAME) return -EINVAL;
+
+    memcpy(buf, profile, len);
+    buf[len] = '\0';
+    return 0;
 }
 
 /* return the profile name accociated with id from the profile list */
 static int get_profile_from_list(char* buf, int id) {
     struct tfa98xx_baseprofile* bprof;
+
+    if (!smp_load_acquire(&tfa98xx_profiles_ready)) return -1;
 
     list_for_each_entry(bprof, &profile_list, list) {
         if (bprof->item_id == id) {
@@ -1614,17 +1621,6 @@ static int get_profile_from_list(char* buf, int id) {
     return -1;
 }
 
-/* search for the profile in the profile list */
-static int is_profile_in_list(char* profile, int len) {
-    struct tfa98xx_baseprofile* bprof;
-
-    list_for_each_entry(bprof, &profile_list, list) {
-        if ((len == bprof->len) && (0 == strncmp(bprof->basename, profile, len))) return 1;
-    }
-
-    return 0;
-}
-
 /*
  * for the profile with id, look if the requested samplerate is
  * supported, if found return the (container)profile for this
@@ -1633,6 +1629,8 @@ static int is_profile_in_list(char* profile, int len) {
 static int get_profile_id_for_sr(int id, unsigned int rate) {
     int idx = 0;
     struct tfa98xx_baseprofile* bprof;
+
+    if (!smp_load_acquire(&tfa98xx_profiles_ready)) return -1;
 
     list_for_each_entry(bprof, &profile_list, list) {
         if (id == bprof->item_id) {
@@ -1656,40 +1654,110 @@ static int is_calibration_profile(char* profile) {
     return 0;
 }
 
-/*
- * adds the (container)profile index of the samplerate found in
- * the (container)profile to a fixed samplerate table in the (mixer)profile
- */
-static int add_sr_to_profile(struct tfa98xx* tfa98xx, char* basename, int len, int profile) {
-    struct tfa98xx_baseprofile* bprof;
-    int idx = 0;
-    unsigned int sr = 0;
+static void tfa98xx_free_profiles(struct list_head* profiles) {
+    struct tfa98xx_baseprofile *bprofile, *next;
 
-    list_for_each_entry(bprof, &profile_list, list) {
-        if ((len == bprof->len) && (0 == strncmp(bprof->basename, basename, len))) {
-            /* add supported samplerate for this profile */
-            sr = tfa98xx_get_profile_sr_v6(tfa98xx->tfa, profile);
-            if (!sr) {
-                pr_err("unable to identify supported sample rate for %s\n", bprof->basename);
-                return -1;
-            }
+    list_for_each_entry_safe(bprofile, next, profiles, list) {
+        list_del(&bprofile->list);
+        kfree(bprofile);
+    }
+}
 
-            /* get the index for this samplerate */
-            idx = tfa98xx_get_fssel(sr);
-            if (idx < 0 || idx >= TFA98XX_NUM_RATES) {
-                pr_err("invalid index for samplerate %d\n", idx);
-                return -1;
-            }
+/* Build privately; readers must never see a partial registry. */
+static int tfa98xx_prepare_profiles(struct tfa98xx* tfa98xx) {
+    LIST_HEAD(profiles);
+    struct tfa98xx_baseprofile *bprofile, *entry;
+    char basename[MAX_CONTROL_NAME];
+    char* profile_name;
+    int prof, nprof, idx, id = 0;
+    unsigned int sr;
+    int ret = 0;
 
-            /* enter the (container)profile for this samplerate at the corresponding index */
-            bprof->sr_rate_sup[idx] = profile;
+    mutex_lock(&tfa98xx_mutex);
+    if (tfa98xx_profiles_ready) goto out;
 
-            pr_info("added profile:samplerate = [%d:%d] for mixer profile: %s\n", profile, sr,
-                    bprof->basename);
-        }
+    nprof = tfa_cnt_get_dev_nprof(tfa98xx->tfa);
+    if (nprof <= 0 || nprof > TFACONT_MAXPROFS) {
+        ret = -EINVAL;
+        goto out;
     }
 
-    return 0;
+    for (prof = 0; prof < nprof; prof++) {
+        profile_name = tfa_cont_profile_name(tfa98xx, prof);
+        if (!profile_name) {
+            ret = -EINVAL;
+            goto out;
+        }
+        /* Calibration variants must not replace a playback rate mapping. */
+        if (is_calibration_profile(profile_name)) continue;
+
+        ret = get_profile_basename(basename, profile_name);
+        if (ret) goto out;
+
+        bprofile = NULL;
+        list_for_each_entry(entry, &profiles, list) {
+            if (!strcmp(entry->basename, basename)) {
+                bprofile = entry;
+                break;
+            }
+        }
+        if (!bprofile) {
+            bprofile = kzalloc(sizeof(*bprofile), GFP_KERNEL);
+            if (!bprofile) {
+                ret = -ENOMEM;
+                goto out;
+            }
+            strcpy(bprofile->basename, basename);
+            bprofile->len = strlen(basename);
+            bprofile->item_id = id++;
+            /* Preserve the original first-variant volume-control policy. */
+            bprofile->has_vstep = !!tfacont_get_max_vstep_v6(tfa98xx->tfa, prof);
+            for (idx = 0; idx < TFA98XX_NUM_RATES; idx++)
+                bprofile->sr_rate_sup[idx] = -1;
+            list_add_tail(&bprofile->list, &profiles);
+        }
+
+        sr = tfa98xx_get_profile_sr_v6(tfa98xx->tfa, prof);
+        idx = tfa98xx_get_fssel(sr);
+        if (idx < 0 || idx >= TFA98XX_NUM_RATES) {
+            dev_err(tfa98xx->dev, "Invalid sample rate %u for profile %d\n", sr, prof);
+            ret = -EINVAL;
+            goto out;
+        }
+        bprofile->sr_rate_sup[idx] = prof;
+    }
+
+    if (!id) {
+        ret = -EINVAL;
+        goto out;
+    }
+    list_splice_tail_init(&profiles, &profile_list);
+    tfa98xx_mixer_profiles = id;
+    smp_store_release(&tfa98xx_profiles_ready, true);
+out:
+    tfa98xx_free_profiles(&profiles);
+    mutex_unlock(&tfa98xx_mutex);
+    return ret;
+}
+
+/* Caller holds tfa98xx_mutex, after ASoC users and firmware work are drained. */
+static void tfa98xx_free_shared_data(void) {
+    if (tfa98xx_device_count) return;
+
+    smp_store_release(&tfa98xx_profiles_ready, false);
+    tfa98xx_free_profiles(&profile_list);
+    tfa98xx_mixer_profiles = 0;
+    tfa98xx_mixer_profile = 0;
+    tfa98xx_sync_count = 0;
+    tfa98xx_controls_owner = NULL;
+    kfree(tfa98xx_container);
+    tfa98xx_container = NULL;
+}
+
+/* Device-list membership precedes asynchronous firmware initialization. */
+static bool tfa98xx_controls_device_ready(struct tfa98xx* tfa98xx) {
+    return smp_load_acquire(&tfa98xx->dsp_fw_state) == TFA98XX_DSP_FW_OK &&
+           tfa98xx->tfa->dev_idx >= 0;
 }
 
 static int tfa98xx_get_vstep(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_value* ucontrol) {
@@ -1708,8 +1776,10 @@ static int tfa98xx_get_vstep(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_
 
     mutex_lock(&tfa98xx_mutex);
     list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
-        int vstep = tfa98xx->prof_vsteps[profile];
+        int vstep;
 
+        if (!tfa98xx_controls_device_ready(tfa98xx)) continue;
+        vstep = tfa98xx->prof_vsteps[profile];
         ucontrol->value.integer.value[tfa98xx->tfa->dev_idx] =
                 tfacont_get_max_vstep_v6(tfa98xx->tfa, profile) - vstep - 1;
     }
@@ -1740,8 +1810,10 @@ static int tfa98xx_set_vstep(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_
         int vstep, vsteps;
         int ready = 0;
         int new_vstep;
-        int value = ucontrol->value.integer.value[tfa98xx->tfa->dev_idx];
+        int value;
 
+        if (!tfa98xx_controls_device_ready(tfa98xx)) continue;
+        value = ucontrol->value.integer.value[tfa98xx->tfa->dev_idx];
         vstep = tfa98xx->prof_vsteps[profile];
         vsteps = tfacont_get_max_vstep_v6(tfa98xx->tfa, profile);
 
@@ -1781,6 +1853,7 @@ static int tfa98xx_set_vstep(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_
 
     if (change) {
         list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+            if (!tfa98xx_controls_device_ready(tfa98xx)) continue;
             mutex_lock(&tfa98xx->dsp_lock);
             tfa_dev_set_state(tfa98xx->tfa, TFA_STATE_UNMUTE);
             mutex_unlock(&tfa98xx->dsp_lock);
@@ -1861,7 +1934,11 @@ static int tfa98xx_set_profile(struct snd_kcontrol* kcontrol, struct snd_ctl_ele
 
 static int tfa98xx_info_profile(struct snd_kcontrol* kcontrol, struct snd_ctl_elem_info* uinfo) {
     char profile_name[MAX_CONTROL_NAME] = {0};
-    int count = tfa98xx_mixer_profiles, err = -1;
+    int count, err;
+
+    if (!smp_load_acquire(&tfa98xx_profiles_ready)) return -EINVAL;
+    count = tfa98xx_mixer_profiles;
+    if (count <= 0) return -EINVAL;
 
     uinfo->type = SNDRV_CTL_ELEM_TYPE_ENUMERATED;
     uinfo->count = 1;
@@ -1894,6 +1971,7 @@ static int tfa98xx_get_stop_ctl(struct snd_kcontrol* kcontrol,
 
     mutex_lock(&tfa98xx_mutex);
     list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+        if (!tfa98xx_controls_device_ready(tfa98xx)) continue;
         ucontrol->value.integer.value[tfa98xx->tfa->dev_idx] = 0;
     }
     mutex_unlock(&tfa98xx_mutex);
@@ -1908,8 +1986,10 @@ static int tfa98xx_set_stop_ctl(struct snd_kcontrol* kcontrol,
     mutex_lock(&tfa98xx_mutex);
     list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
         int ready = 0;
-        int i = tfa98xx->tfa->dev_idx;
+        int i;
 
+        if (!tfa98xx_controls_device_ready(tfa98xx)) continue;
+        i = tfa98xx->tfa->dev_idx;
         pr_info("%d: %ld\n", i, ucontrol->value.integer.value[i]);
 
         tfa98xx_dsp_system_stable_v6(tfa98xx->tfa, &ready);
@@ -1950,8 +2030,10 @@ static int tfa98xx_set_cal_ctl(struct snd_kcontrol* kcontrol, struct snd_ctl_ele
     mutex_lock(&tfa98xx_mutex);
     list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
         enum tfa_error err;
-        int i = tfa98xx->tfa->dev_idx;
+        int i;
 
+        if (!tfa98xx_controls_device_ready(tfa98xx)) continue;
+        i = tfa98xx->tfa->dev_idx;
         tfa98xx->cal_data = (uint16_t)ucontrol->value.integer.value[i];
 
         mutex_lock(&tfa98xx->dsp_lock);
@@ -1972,6 +2054,7 @@ static int tfa98xx_get_cal_ctl(struct snd_kcontrol* kcontrol, struct snd_ctl_ele
 
     mutex_lock(&tfa98xx_mutex);
     list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+        if (!tfa98xx_controls_device_ready(tfa98xx)) continue;
         mutex_lock(&tfa98xx->dsp_lock);
         ucontrol->value.integer.value[tfa98xx->tfa->dev_idx] =
                 tfa_dev_mtp_get(tfa98xx->tfa, TFA_MTP_RE25_PRIM);
@@ -2049,133 +2132,119 @@ static int tfa98xx_get_stereo_ctl(struct snd_kcontrol* kcontrol,
     return 0;
 }
 
+static int tfa98xx_add_control(struct snd_soc_component* component,
+                               const struct snd_kcontrol_new* control,
+                               struct snd_kcontrol** added, int* count) {
+    struct snd_kcontrol* kcontrol;
+    int ret;
+
+    kcontrol = snd_soc_cnew(control, component, control->name, component->name_prefix);
+    if (!kcontrol) return -ENOMEM;
+    ret = snd_ctl_add(component->card->snd_card, kcontrol);
+    /* snd_ctl_add() frees the failed control itself. */
+    if (ret) return ret;
+    added[(*count)++] = kcontrol;
+    return 0;
+}
+
 static int tfa98xx_create_controls(struct tfa98xx* tfa98xx) {
-    int prof, nprof, mix_index = 0;
-    int nr_controls = 0, id = 0;
-    char* name;
+    struct snd_soc_component* component = tfa98xx->component;
     struct tfa98xx_baseprofile* bprofile;
+    struct snd_kcontrol** added;
+    char name[MAX_CONTROL_NAME];
+    struct snd_kcontrol_new control = {
+            .iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+            .name = name,
+    };
+    int nr_controls = 3, count = 0;
+    int ret;
 
-    /* Create the following controls:
-     *  - enum control to select the active profile
-     *  - one volume control for each profile hosting a vstep
-     *  - Stop control on TFA1 devices
-     */
+    if (tfa98xx->tfa->dev_idx != 0) return -EINVAL;
 
-    nr_controls = 2; /* Profile and stop control */
+    mutex_lock(&tfa98xx_mutex);
+    if (tfa98xx->controls_registered) {
+        mutex_unlock(&tfa98xx_mutex);
+        return 0;
+    }
+    if (tfa98xx_controls_owner && tfa98xx_controls_owner != tfa98xx) {
+        mutex_unlock(&tfa98xx_mutex);
+        return -EBUSY;
+    }
+    tfa98xx_controls_owner = tfa98xx;
+    mutex_unlock(&tfa98xx_mutex);
 
-    nr_controls += 1; /* TFA_CHIP_SELECTOR */
+    ret = tfa98xx_prepare_profiles(tfa98xx);
+    if (ret) goto release_owner;
 
-    if (tfa98xx->flags & TFA98XX_FLAG_CALIBRATION_CTL) nr_controls += 1; /* calibration */
-
-    /* allocate the tfa98xx_controls base on the nr of profiles */
-    nprof = tfa_cnt_get_dev_nprof(tfa98xx->tfa);
-    for (prof = 0; prof < nprof; prof++) {
-        if (tfacont_get_max_vstep_v6(tfa98xx->tfa, prof))
-            nr_controls++; /* Playback Volume control */
+    if (tfa98xx->flags & TFA98XX_FLAG_CALIBRATION_CTL) nr_controls++;
+    list_for_each_entry(bprofile, &profile_list, list) {
+        if (bprofile->has_vstep) nr_controls++;
+    }
+    added = kcalloc(nr_controls, sizeof(*added), GFP_KERNEL);
+    if (!added) {
+        ret = -ENOMEM;
+        goto release_owner;
     }
 
-    tfa98xx_controls = devm_kzalloc(tfa98xx->component->dev,
-                                    nr_controls * sizeof(tfa98xx_controls[0]), GFP_KERNEL);
-    if (!tfa98xx_controls) return -ENOMEM;
+    /* ALSA copies each stack template and name before returning. */
+    scnprintf(name, sizeof(name), "%s Profile", tfa98xx->fw.name);
+    control.info = tfa98xx_info_profile;
+    control.get = tfa98xx_get_profile;
+    control.put = tfa98xx_set_profile;
+    ret = tfa98xx_add_control(component, &control, added, &count);
+    if (ret) goto rollback;
 
-    /* Create a mixer item for selecting the active profile */
-    name = devm_kzalloc(tfa98xx->component->dev, MAX_CONTROL_NAME, GFP_KERNEL);
-    if (!name) return -ENOMEM;
-    scnprintf(name, MAX_CONTROL_NAME, "%s Profile", tfa98xx->fw.name);
-    tfa98xx_controls[mix_index].name = name;
-    tfa98xx_controls[mix_index].iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-    tfa98xx_controls[mix_index].info = tfa98xx_info_profile;
-    tfa98xx_controls[mix_index].get = tfa98xx_get_profile;
-    tfa98xx_controls[mix_index].put = tfa98xx_set_profile;
-    // tfa98xx_controls[mix_index].private_value = profs; /* save number of profiles */
-    mix_index++;
-
-    /* create mixer items for each profile that has volume */
-    for (prof = 0; prof < nprof; prof++) {
-        /* create an new empty profile */
-        bprofile = devm_kzalloc(tfa98xx->component->dev, sizeof(*bprofile), GFP_KERNEL);
-        if (!bprofile) return -ENOMEM;
-
-        bprofile->len = 0;
-        bprofile->item_id = -1;
-        INIT_LIST_HEAD(&bprofile->list);
-
-        /* copy profile name into basename until the . */
-        get_profile_basename(bprofile->basename, tfa_cont_profile_name(tfa98xx, prof));
-        bprofile->len = strlen(bprofile->basename);
-
-        /*
-         * search the profile list for a profile with basename, if it is not found then
-         * add it to the list and add a new mixer control (if it has vsteps)
-         * also, if it is a calibration profile, do not add it to the list
-         */
-        if ((is_profile_in_list(bprofile->basename, bprofile->len) == 0) &&
-            is_calibration_profile(tfa_cont_profile_name(tfa98xx, prof)) == 0) {
-            /* the profile is not present, add it to the list */
-            list_add(&bprofile->list, &profile_list);
-            bprofile->item_id = id++;
-
-            pr_info("profile added [%d]: %s\n", bprofile->item_id, bprofile->basename);
-
-            if (tfacont_get_max_vstep_v6(tfa98xx->tfa, prof)) {
-                name = devm_kzalloc(tfa98xx->component->dev, MAX_CONTROL_NAME, GFP_KERNEL);
-                if (!name) return -ENOMEM;
-
-                scnprintf(name, MAX_CONTROL_NAME, "%s %s Playback Volume", tfa98xx->fw.name,
-                          bprofile->basename);
-
-                tfa98xx_controls[mix_index].name = name;
-                tfa98xx_controls[mix_index].iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-                tfa98xx_controls[mix_index].info = tfa98xx_info_vstep;
-                tfa98xx_controls[mix_index].get = tfa98xx_get_vstep;
-                tfa98xx_controls[mix_index].put = tfa98xx_set_vstep;
-                tfa98xx_controls[mix_index].private_value =
-                        bprofile->item_id; /* save profile index */
-                mix_index++;
-            }
-        }
-
-        /* look for the basename profile in the list of mixer profiles and add the
-           container profile index to the supported samplerates of this mixer profile */
-        add_sr_to_profile(tfa98xx, bprofile->basename, bprofile->len, prof);
+    list_for_each_entry(bprofile, &profile_list, list) {
+        if (!bprofile->has_vstep) continue;
+        scnprintf(name, sizeof(name), "%s %s Playback Volume", tfa98xx->fw.name,
+                  bprofile->basename);
+        control.info = tfa98xx_info_vstep;
+        control.get = tfa98xx_get_vstep;
+        control.put = tfa98xx_set_vstep;
+        control.private_value = bprofile->item_id;
+        ret = tfa98xx_add_control(component, &control, added, &count);
+        if (ret) goto rollback;
     }
 
-    /* set the number of user selectable profiles in the mixer */
-    tfa98xx_mixer_profiles = id;
-
-    /* Create a mixer item for stop control on TFA1 */
-    name = devm_kzalloc(tfa98xx->component->dev, MAX_CONTROL_NAME, GFP_KERNEL);
-    if (!name) return -ENOMEM;
-
-    scnprintf(name, MAX_CONTROL_NAME, "%s Stop", tfa98xx->fw.name);
-    tfa98xx_controls[mix_index].name = name;
-    tfa98xx_controls[mix_index].iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-    tfa98xx_controls[mix_index].info = tfa98xx_info_stop_ctl;
-    tfa98xx_controls[mix_index].get = tfa98xx_get_stop_ctl;
-    tfa98xx_controls[mix_index].put = tfa98xx_set_stop_ctl;
-    mix_index++;
+    scnprintf(name, sizeof(name), "%s Stop", tfa98xx->fw.name);
+    control.info = tfa98xx_info_stop_ctl;
+    control.get = tfa98xx_get_stop_ctl;
+    control.put = tfa98xx_set_stop_ctl;
+    control.private_value = 0;
+    ret = tfa98xx_add_control(component, &control, added, &count);
+    if (ret) goto rollback;
 
     if (tfa98xx->flags & TFA98XX_FLAG_CALIBRATION_CTL) {
-        name = devm_kzalloc(tfa98xx->component->dev, MAX_CONTROL_NAME, GFP_KERNEL);
-        if (!name) return -ENOMEM;
-
-        scnprintf(name, MAX_CONTROL_NAME, "%s Calibration", tfa98xx->fw.name);
-        tfa98xx_controls[mix_index].name = name;
-        tfa98xx_controls[mix_index].iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-        tfa98xx_controls[mix_index].info = tfa98xx_info_cal_ctl;
-        tfa98xx_controls[mix_index].get = tfa98xx_get_cal_ctl;
-        tfa98xx_controls[mix_index].put = tfa98xx_set_cal_ctl;
-        mix_index++;
+        scnprintf(name, sizeof(name), "%s Calibration", tfa98xx->fw.name);
+        control.info = tfa98xx_info_cal_ctl;
+        control.get = tfa98xx_get_cal_ctl;
+        control.put = tfa98xx_set_cal_ctl;
+        ret = tfa98xx_add_control(component, &control, added, &count);
+        if (ret) goto rollback;
     }
 
-    tfa98xx_controls[mix_index].name = "TFA_CHIP_SELECTOR";
-    tfa98xx_controls[mix_index].iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-    tfa98xx_controls[mix_index].info = tfa98xx_info_stereo_ctl;
-    tfa98xx_controls[mix_index].get = tfa98xx_get_stereo_ctl;
-    tfa98xx_controls[mix_index].put = tfa98xx_set_stereo_ctl;
-    mix_index++;
+    control.name = "TFA_CHIP_SELECTOR";
+    control.info = tfa98xx_info_stereo_ctl;
+    control.get = tfa98xx_get_stereo_ctl;
+    control.put = tfa98xx_set_stereo_ctl;
+    ret = tfa98xx_add_control(component, &control, added, &count);
+    if (ret) goto rollback;
 
-    return snd_soc_add_component_controls(tfa98xx->component, tfa98xx_controls, mix_index);
+    mutex_lock(&tfa98xx_mutex);
+    tfa98xx->controls_registered = true;
+    mutex_unlock(&tfa98xx_mutex);
+    kfree(added);
+    return 0;
+
+rollback:
+    /* Do not take tfa98xx_mutex across ALSA's controls_rwsem. */
+    while (count) snd_ctl_remove(component->card->snd_card, added[--count]);
+    kfree(added);
+release_owner:
+    mutex_lock(&tfa98xx_mutex);
+    if (tfa98xx_controls_owner == tfa98xx) tfa98xx_controls_owner = NULL;
+    mutex_unlock(&tfa98xx_mutex);
+    return ret;
 }
 
 static void* tfa98xx_devm_kstrdup(struct device* dev, char* buf) {
@@ -2716,13 +2785,19 @@ static void tfa98xx_container_loaded(const struct firmware* cont, void* context)
                      dflt_prof_name);
     }
 
-    tfa98xx->dsp_fw_state = TFA98XX_DSP_FW_OK;
+    /* Only controls for the master, and never report an incomplete set as ready. */
+    if (no_start == 0 && tfa98xx->tfa->dev_idx == 0) {
+        ret = tfa98xx_create_controls(tfa98xx);
+        if (ret) {
+            dev_err(tfa98xx->dev, "Failed to create firmware controls: %d\n", ret);
+            return;
+        }
+    }
+
+    smp_store_release(&tfa98xx->dsp_fw_state, TFA98XX_DSP_FW_OK);
     pr_info("Firmware init complete\n");
 
     if (no_start != 0) return;
-
-    /* Only controls for master device */
-    if (tfa98xx->tfa->dev_idx == 0) tfa98xx_create_controls(tfa98xx);
 
     tfa98xx_inputdev_check_register(tfa98xx);
 
@@ -2747,22 +2822,27 @@ static void tfa98xx_container_loaded(const struct firmware* cont, void* context)
 }
 
 static int tfa98xx_load_container(struct tfa98xx* tfa98xx) {
+    char cnt_name[32];
+    const char* name = fw_name;
+    int ret;
+
+    /* A completed request also belongs to this binding until teardown. */
+    if (tfa98xx->fw_requested) return 0;
+    tfa98xx->fw_requested = true;
     tfa98xx->dsp_fw_state = TFA98XX_DSP_FW_PENDING;
 
-    /* OPPO ships per-project containers named tfa98xx_<project>.cnt (e.g.
-       tfa98xx_18081.cnt for 18081) under /vendor/firmware; derive the name
-       from the project id like the vendor module does, falling back to the
-       fw_name module parameter when the project id is unavailable. */
+    /* request_firmware_nowait() copies the name before returning. */
     if (PBEM00_PROJECT_ID > 0) {
-        static char cnt_name[32]; /* must outlive the async fw request */
-
         snprintf(cnt_name, sizeof(cnt_name), "tfa98xx_%u.cnt", PBEM00_PROJECT_ID);
-        return request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT, cnt_name, tfa98xx->dev,
-                                       GFP_KERNEL, tfa98xx, tfa98xx_container_loaded);
+        name = cnt_name;
     }
-
-    return request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT, fw_name, tfa98xx->dev,
-                                   GFP_KERNEL, tfa98xx, tfa98xx_container_loaded);
+    ret = request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT, name, tfa98xx->dev,
+                                  GFP_KERNEL, tfa98xx, tfa98xx_container_loaded);
+    if (ret) {
+        tfa98xx->fw_requested = false;
+        tfa98xx->dsp_fw_state = TFA98XX_DSP_FW_FAIL;
+    }
+    return ret;
 }
 
 static void tfa98xx_tapdet(struct tfa98xx* tfa98xx) {
@@ -3061,7 +3141,11 @@ static int tfa98xx_startup(struct snd_pcm_substream* substream, struct snd_soc_d
     if (!basename) return -ENOMEM;
 
     /* copy profile name into basename until the . */
-    get_profile_basename(basename, tfa_cont_profile_name(tfa98xx, tfa98xx->profile));
+    err = get_profile_basename(basename, tfa_cont_profile_name(tfa98xx, tfa98xx->profile));
+    if (err) {
+        kfree(basename);
+        return err;
+    }
     len = strlen(basename);
 
     /* loop over all profiles and get the supported samples rate(s) from
@@ -3335,55 +3419,88 @@ static struct snd_soc_dai_driver tfa98xx_dai[] = {
         },
 };
 
+static void tfa98xx_stop_component(struct tfa98xx* tfa98xx) {
+    /* One request per binding; never wait while holding a callback's lock. */
+    request_firmware_nowait_cancel(tfa98xx->dev, tfa98xx, tfa98xx_container_loaded);
+    tfa98xx->fw_requested = false;
+
+    tfa98xx_interrupt_enable(tfa98xx, false);
+    if (tfa98xx->component) tfa98xx_inputdev_unregister(tfa98xx);
+
+    if (tfa98xx->tfa98xx_wq) {
+        /* Monitor/init can queue one another; prevent requeue while draining. */
+        disable_delayed_work_sync(&tfa98xx->interrupt_work);
+        disable_delayed_work_sync(&tfa98xx->monitor_work);
+        disable_delayed_work_sync(&tfa98xx->init_work);
+        disable_delayed_work_sync(&tfa98xx->tapdet_work);
+        disable_delayed_work_sync(&tfa98xx->nmodeupdate_work);
+        tfa98xx->work_disabled = true;
+        destroy_workqueue(tfa98xx->tfa98xx_wq);
+        tfa98xx->tfa98xx_wq = NULL;
+    }
+
+    mutex_lock(&tfa98xx_mutex);
+    tfa98xx->controls_registered = false;
+    if (tfa98xx_controls_owner == tfa98xx) tfa98xx_controls_owner = NULL;
+    if (tfa98xx_whole_v6 == tfa98xx) tfa98xx_whole_v6 = NULL;
+    mutex_unlock(&tfa98xx_mutex);
+    tfa98xx->dsp_fw_state = TFA98XX_DSP_FW_NONE;
+    tfa98xx->dsp_init = TFA98XX_DSP_INIT_STOPPED;
+    tfa98xx->component = NULL;
+}
+
 static int tfa98xx_probe(struct snd_soc_component* component) {
     struct tfa98xx* tfa98xx = snd_soc_component_get_drvdata(component);
-    int ret = 0;
+    int ret;
 
     pr_info("%s\n", __func__);
 
-    tfa98xx_whole_v6 = tfa98xx;
-    /* setup work queue, will be used to initial DSP on first boot up */
-    tfa98xx->tfa98xx_wq = create_singlethread_workqueue("tfa98xx");
-    if (!tfa98xx->tfa98xx_wq) return -ENOMEM;
-
-    INIT_DELAYED_WORK(&tfa98xx->init_work, tfa98xx_dsp_init_work);
-    INIT_DELAYED_WORK(&tfa98xx->monitor_work, tfa98xx_monitor);
-    INIT_DELAYED_WORK(&tfa98xx->interrupt_work, tfa98xx_interrupt);
-    INIT_DELAYED_WORK(&tfa98xx->tapdet_work, tfa98xx_tapdet_work);
-    INIT_DELAYED_WORK(&tfa98xx->nmodeupdate_work, tfa98xx_nmode_update_work);
-
+    /* ASoC serializes binding transitions; do not requeue within one binding. */
+    if (tfa98xx->component)
+        return tfa98xx->component == component ? 0 : -EBUSY;
     tfa98xx->component = component;
-
-    ret = tfa98xx_load_container(tfa98xx);
-    pr_info("Container loading requested: %d\n", ret);
+    tfa98xx_whole_v6 = tfa98xx;
+    tfa98xx->tfa98xx_wq = create_singlethread_workqueue("tfa98xx");
+    if (!tfa98xx->tfa98xx_wq) {
+        ret = -ENOMEM;
+        goto err_stop;
+    }
+    if (tfa98xx->work_disabled) {
+        enable_delayed_work(&tfa98xx->interrupt_work);
+        enable_delayed_work(&tfa98xx->monitor_work);
+        enable_delayed_work(&tfa98xx->init_work);
+        enable_delayed_work(&tfa98xx->tapdet_work);
+        enable_delayed_work(&tfa98xx->nmodeupdate_work);
+        tfa98xx->work_disabled = false;
+    }
 
     tfa98xx_add_widgets(tfa98xx);
 
-    snd_soc_add_component_controls(tfa98xx->component, tfa98xx_snd_controls,
-                                   ARRAY_SIZE(tfa98xx_snd_controls));
+    ret = snd_soc_add_component_controls(component, tfa98xx_snd_controls,
+                                          ARRAY_SIZE(tfa98xx_snd_controls));
+    if (ret) goto err_stop;
+    ret = snd_soc_add_component_controls(component, ftm_spk_rev_controls,
+                                          ARRAY_SIZE(ftm_spk_rev_controls));
+    if (ret) goto err_stop;
 
-    snd_soc_add_component_controls(tfa98xx->component, ftm_spk_rev_controls,
-                                   ARRAY_SIZE(ftm_spk_rev_controls));
+    /* Submit last: a failed probe must not leave an asynchronous callback. */
+    ret = tfa98xx_load_container(tfa98xx);
+    pr_info("Container loading requested: %d\n", ret);
+    if (ret) goto err_stop;
 
     dev_info(component->dev, "tfa98xx codec registered (%s) ret=%d", tfa98xx->fw.name, ret);
+    return 0;
 
+err_stop:
+    /* ASoC does not call .remove() when this .probe() fails. */
+    tfa98xx_stop_component(tfa98xx);
     return ret;
 }
 
 static void tfa98xx_remove(struct snd_soc_component* component) {
     struct tfa98xx* tfa98xx = snd_soc_component_get_drvdata(component);
-    pr_debug("\n");
 
-    tfa98xx_interrupt_enable(tfa98xx, false);
-
-    tfa98xx_inputdev_unregister(tfa98xx);
-
-    cancel_delayed_work_sync(&tfa98xx->interrupt_work);
-    cancel_delayed_work_sync(&tfa98xx->monitor_work);
-    cancel_delayed_work_sync(&tfa98xx->init_work);
-    cancel_delayed_work_sync(&tfa98xx->tapdet_work);
-
-    if (tfa98xx->tfa98xx_wq) destroy_workqueue(tfa98xx->tfa98xx_wq);
+    tfa98xx_stop_component(tfa98xx);
 }
 
 static struct snd_soc_component_driver soc_component_dev_tfa98xx = {
@@ -3611,6 +3728,13 @@ static int tfa98xx_i2c_probe(struct i2c_client* i2c) {
     i2c_set_clientdata(i2c, tfa98xx);
     mutex_init(&tfa98xx->dsp_lock);
     init_waitqueue_head(&tfa98xx->wq);
+    INIT_LIST_HEAD(&tfa98xx->list);
+    /* Removal must also be safe if the component was never probed. */
+    INIT_DELAYED_WORK(&tfa98xx->init_work, tfa98xx_dsp_init_work);
+    INIT_DELAYED_WORK(&tfa98xx->monitor_work, tfa98xx_monitor);
+    INIT_DELAYED_WORK(&tfa98xx->interrupt_work, tfa98xx_interrupt);
+    INIT_DELAYED_WORK(&tfa98xx->tapdet_work, tfa98xx_tapdet_work);
+    INIT_DELAYED_WORK(&tfa98xx->nmodeupdate_work, tfa98xx_nmode_update_work);
 
     tfa98xx->tfa98xx_vdd = devm_regulator_get(&i2c->dev, "tfa9890_vdd");
     if (IS_ERR(tfa98xx->tfa98xx_vdd)) {
@@ -3671,6 +3795,7 @@ static int tfa98xx_i2c_probe(struct i2c_client* i2c) {
 
     tfa98xx->tfa->data = (void*)tfa98xx;
     tfa98xx->tfa->cachep = tfa98xx_cache;
+    tfa98xx->tfa->dev_idx = -1;
 
     ret = of_property_read_u32(i2c->dev.of_node, "tfa_min_range", &tfa98xx->tfa->min_mohms);
     if (ret) {
@@ -3709,11 +3834,23 @@ static int tfa98xx_i2c_probe(struct i2c_client* i2c) {
 
     tfa98xx_append_i2c_address(&i2c->dev, i2c, NULL, 0, dai, ARRAY_SIZE(tfa98xx_dai));
 
+    /* Registration can bind a waiting card and submit firmware immediately. */
+    mutex_lock(&tfa98xx_mutex);
+    tfa98xx_device_count++;
+    list_add(&tfa98xx->list, &tfa98xx_device_list);
+    mutex_unlock(&tfa98xx_mutex);
+
     ret = devm_snd_soc_register_component(&i2c->dev, &soc_component_dev_tfa98xx, dai,
                                           ARRAY_SIZE(tfa98xx_dai));
 
     if (ret < 0) {
         dev_err(&i2c->dev, "Failed to register TFA98xx: %d\n", ret);
+        tfa98xx_stop_component(tfa98xx);
+        mutex_lock(&tfa98xx_mutex);
+        list_del_init(&tfa98xx->list);
+        tfa98xx_device_count--;
+        tfa98xx_free_shared_data();
+        mutex_unlock(&tfa98xx_mutex);
         return ret;
     }
 #if 0
@@ -3758,13 +3895,6 @@ static int tfa98xx_i2c_probe(struct i2c_client* i2c) {
 
     pr_info("%s Probe completed successfully!\n", __func__);
 
-    INIT_LIST_HEAD(&tfa98xx->list);
-
-    mutex_lock(&tfa98xx_mutex);
-    tfa98xx_device_count++;
-    list_add(&tfa98xx->list, &tfa98xx_device_list);
-    mutex_unlock(&tfa98xx_mutex);
-
     return 0;
 }
 
@@ -3773,14 +3903,11 @@ static void tfa98xx_i2c_remove(struct i2c_client* i2c) {
 
     pr_info("addr=0x%x\n", i2c->addr);
 
-    tfa98xx_interrupt_enable(tfa98xx, false);
-
-    cancel_delayed_work_sync(&tfa98xx->interrupt_work);
-    cancel_delayed_work_sync(&tfa98xx->monitor_work);
-    cancel_delayed_work_sync(&tfa98xx->init_work);
-    cancel_delayed_work_sync(&tfa98xx->tapdet_work);
-
-    cancel_delayed_work_sync(&tfa98xx->nmodeupdate_work);
+    /* Drain card users and component callbacks before releasing shared data.
+     * The devres unregister later safely finds no component on this device.
+     */
+    snd_soc_unregister_component_by_driver(&i2c->dev, &soc_component_dev_tfa98xx);
+    tfa98xx_stop_component(tfa98xx);
 
     device_remove_bin_file(&i2c->dev, &dev_attr_reg);
     device_remove_bin_file(&i2c->dev, &dev_attr_rw);
@@ -3788,12 +3915,10 @@ static void tfa98xx_i2c_remove(struct i2c_client* i2c) {
     tfa98xx_debug_remove(tfa98xx);
 
     mutex_lock(&tfa98xx_mutex);
-    list_del(&tfa98xx->list);
+    list_del_init(&tfa98xx->list);
     tfa98xx_device_count--;
-    if (tfa98xx_device_count == 0) {
-        kfree(tfa98xx_container);
-        tfa98xx_container = NULL;
-    }
+    tfa98xx->tfa->cnt = NULL;
+    tfa98xx_free_shared_data();
     mutex_unlock(&tfa98xx_mutex);
 }
 

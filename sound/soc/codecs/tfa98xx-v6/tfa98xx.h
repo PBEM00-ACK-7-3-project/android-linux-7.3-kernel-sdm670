@@ -85,6 +85,7 @@ struct tfa98xx_baseprofile {
     int len;                            /* profile length */
     int item_id;                        /* profile id */
     int sr_rate_sup[TFA98XX_NUM_RATES]; /* sample rates supported by this profile */
+    bool has_vstep;                     /* first variant supplies a volume control */
     struct list_head list;              /* list of all profiles */
 };
 
@@ -93,6 +94,9 @@ struct tfa98xx {
     struct i2c_client* i2c;
     struct regulator* vdd;
     struct snd_soc_component* component;
+    bool controls_registered;
+    bool fw_requested; /* at most one request, including completed, per binding */
+    bool work_disabled; /* delayed work is disabled between successful bindings */
     struct workqueue_struct* tfa98xx_wq;
     struct delayed_work init_work;
     struct delayed_work monitor_work;
