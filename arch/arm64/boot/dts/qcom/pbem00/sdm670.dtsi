@@ -27,6 +27,7 @@
 #include <dt-bindings/interconnect/qcom,osm-l3.h>
 #include <dt-bindings/interconnect/qcom,sdm670-rpmh.h>
 #include <dt-bindings/clock/qcom,aop-qmp.h>
+#include <dt-bindings/firmware/qcom,scm.h>
 #include <dt-bindings/soc/qcom,apr.h>
 
 #define MHZ_TO_MBPS(mhz, w) ((mhz * 1000000 * w) / (1024 * 1024))
@@ -2153,6 +2154,51 @@
 			};
 
 			/*
+			 * Stock adsprpc-smd CB9..12 use LPASS streams 0x1803..6.
+			 * reg is the DSP session ID, not the stock node index.
+			 * Keep the secure domain default and the separate RPC heap.
+			 */
+			fastrpc {
+				compatible = "qcom,fastrpc";
+				qcom,glink-channels = "fastrpcglink-apps-dsp";
+				label = "adsp";
+				memory-region = <&adsp_mem>;
+				qcom,vmids = <QCOM_SCM_VMID_LPASS
+					      QCOM_SCM_VMID_ADSP_HEAP>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				compute-cb@3 {
+					compatible = "qcom,fastrpc-compute-cb";
+					reg = <3>;
+					iommus = <&apps_smmu 0x1803 0x0>;
+					dma-coherent;
+				};
+
+				compute-cb@4 {
+					compatible = "qcom,fastrpc-compute-cb";
+					reg = <4>;
+					iommus = <&apps_smmu 0x1804 0x0>;
+					dma-coherent;
+				};
+
+				compute-cb@5 {
+					compatible = "qcom,fastrpc-compute-cb";
+					reg = <5>;
+					iommus = <&apps_smmu 0x1805 0x0>;
+					dma-coherent;
+				};
+
+				/* Stock shared-cb gives no count; keep one session. */
+				compute-cb@6 {
+					compatible = "qcom,fastrpc-compute-cb";
+					reg = <6>;
+					iommus = <&apps_smmu 0x1806 0x0>;
+					dma-coherent;
+				};
+			};
+
+			/*
 			 * Receive intent pool for the router channel, sized
 			 * after the stock IPC-Router xprt pool: QMI responses
 			 * (servreg domain lists, slim select replies) arrive
@@ -2710,26 +2756,32 @@
 			iommus = <&apps_smmu 0x142A 0x30>;
 			dma-coherent;
 		};
+
+		/* Keep the stock overlay symbols; GLINK owns these four streams. */
 		msm_fastrpc_compute_cb9: qcom,msm_fastrpc_compute_cb9 {
 			compatible = "qcom,msm-fastrpc-compute-cb";
+			status = "disabled";
 			label = "adsprpc-smd";
 			iommus = <&apps_smmu 0x1803 0x0>;
 			dma-coherent;
 		};
 		msm_fastrpc_compute_cb10: qcom,msm_fastrpc_compute_cb10 {
 			compatible = "qcom,msm-fastrpc-compute-cb";
+			status = "disabled";
 			label = "adsprpc-smd";
 			iommus = <&apps_smmu 0x1804 0x0>;
 			dma-coherent;
 		};
 		msm_fastrpc_compute_cb11: qcom,msm_fastrpc_compute_cb11 {
 			compatible = "qcom,msm-fastrpc-compute-cb";
+			status = "disabled";
 			label = "adsprpc-smd";
 			iommus = <&apps_smmu 0x1805 0x0>;
 			dma-coherent;
 		};
 		msm_fastrpc_compute_cb12: qcom,msm_fastrpc_compute_cb12 {
 			compatible = "qcom,msm-fastrpc-compute-cb";
+			status = "disabled";
 			label = "adsprpc-smd";
 			iommus = <&apps_smmu 0x1806 0x0>;
 			dma-coherent;
